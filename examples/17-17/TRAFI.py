@@ -924,7 +924,7 @@ def main():
         # Optional RL demo: random per-intersection actions
         actions_fn = None
         if args.rl_demo:
-            rng = np.random.default_rng(42)
+            rng = np.random.default_rng(38)
 
             def actions_fn(step):
                 if step % int(sim.min_green) != 0:
