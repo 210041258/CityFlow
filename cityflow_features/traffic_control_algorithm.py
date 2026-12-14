@@ -1,143 +1,129 @@
 #!/usr/bin/env python3
-"""
-Feature Counter Module - Traffic Control Algorithms (Non-MARL)
-Used by: run.py --training-env --algorithm [fixed-time|adaptive|optimized]
-"""
+"""Non-MARL traffic control algorithms (fixed-time / adaptive / optimized)."""
+from __future__ import annotations
 
-from collections import defaultdict
+import logging
+from collections import deque
+from dataclasses import dataclass
+from typing import Deque, Dict, Literal, Tuple
+
+logger = logging.getLogger(__name__)
+AlgorithmType = Literal["fixed-time", "adaptive", "optimized"]
+
+CYCLE, PHASE = 60.0, 30.0
+BASE = 30.0
+MIN_G, MAX_G = 8.0, 60.0
+LOST = 3.0 + 2.0
+HYST = 0.15
+HISTORY = 5000
+
+
+@dataclass(frozen=True)
+class PhaseDecision:
+    intersection: str
+    phase: int
+    duration: float
+    algorithm: str
+
 
 class TrafficControlAlgorithm:
-    """Non-MARL traffic control algorithms for training"""
-    
-    def __init__(self, algorithm_type='adaptive'):
-        self.algorithm_type = algorithm_type  # 'fixed-time', 'adaptive', 'optimized'
-        self.phase_plans = defaultdict(lambda: {'red_time': 30, 'green_time': 30})
+    def __init__(self, algorithm_type: AlgorithmType = "adaptive") -> None:
+        if algorithm_type not in ("fixed-time", "adaptive", "optimized"):
+            raise ValueError(f"Unknown algorithm_type: {algorithm_type!r}")
+        self.algorithm_type = algorithm_type
         self.optimization_events = 0
-        self.phase_decisions = []
-        self.performance_history = []
-        
-    def fixed_time_control(self, intersection_id, current_time):
-        """Fixed-time signal control (no adaptation)"""
-        cycle_time = 60  # 60 seconds
-        phase_index = int((current_time % cycle_time) / 30)
-        return phase_index, 30  # phase, duration
-    
-    def adaptive_control(self, intersection_id, vehicle_count_ns, vehicle_count_ew, current_congestion):
-        """Adaptive signal control based on queue lengths"""
-        total_vehicles = vehicle_count_ns + vehicle_count_ew
-        
-        # Adjust phase times based on queue ratio
-        ns_ratio = vehicle_count_ns / max(total_vehicles, 1)
-        ew_ratio = vehicle_count_ew / max(total_vehicles, 1)
-        
-        # Base times
-        base_time = 30
-        
-        # Adapt based on congestion
-        if current_congestion > 0.7:
-            # High congestion: prioritize direction with more vehicles
-            if ns_ratio > 0.6:
-                ns_time = int(base_time * 1.3)
-                ew_time = int(base_time * 0.7)
-            else:
-                ns_time = int(base_time * 0.7)
-                ew_time = int(base_time * 1.3)
+        self.phase_decisions: Deque[PhaseDecision] = deque(maxlen=HISTORY)
+        self._last: Dict[str, int] = {}
+
+    def fixed_time_control(self, iid: str, t: float) -> Tuple[int, float]:
+        if t < 0:
+            raise ValueError("current_time must be >= 0")
+        return int((t % CYCLE) // PHASE), PHASE
+
+    def adaptive_control(self, iid: str, ns: int, ew: int, cong: float):
+        ns, ew = _sanitize(ns, ew)
+        c = _clamp(cong, 0.0, 1.0)
+        tot = ns + ew
+        nr = ns / tot if tot else 0.5
+        er = 1.0 - nr
+        if c > 0.7:
+            nt = BASE * (1.3 if nr > 0.6 else 0.7)
+            et = BASE * (1.3 if er > 0.6 else 0.7)
         else:
-            # Normal: balanced timing
-            ns_time = base_time
-            ew_time = base_time
-        
-        # Determine current phase (simplified)
-        phase_index = 0 if ns_ratio > 0.5 else 1
-        duration = ns_time if phase_index == 0 else ew_time
-        
+            nt = et = BASE
         self.optimization_events += 1
-        return phase_index, duration
-    
-    def optimized_control(self, intersection_id, vehicle_count_ns, vehicle_count_ew, 
-                         waiting_ns, waiting_ew, current_congestion):
-        """Optimized signal control with multiple parameters"""
-        total_vehicles = vehicle_count_ns + vehicle_count_ew
-        total_waiting = waiting_ns + waiting_ew
-        
-        # Calculate urgency scores
-        ns_urgency = (vehicle_count_ns * 0.4) + (waiting_ns * 0.6)
-        ew_urgency = (vehicle_count_ew * 0.4) + (waiting_ew * 0.6)
-        
-        # Normalize
-        max_urgency = max(ns_urgency, ew_urgency, 1)
-        ns_priority = ns_urgency / max_urgency
-        ew_priority = ew_urgency / max_urgency
-        
-        # Optimize cycle time based on congestion
-        base_cycle = 60
-        if current_congestion > 0.8:
-            cycle_time = int(base_cycle * 0.8)  # Shorter cycles in high congestion
-        elif current_congestion < 0.3:
-            cycle_time = int(base_cycle * 1.2)  # Longer cycles in free flow
-        else:
-            cycle_time = base_cycle
-        
-        # Allocate green time proportionally
-        ns_green = int((cycle_time - 10) * ns_priority)  # 10s for yellow phases
-        ew_green = (cycle_time - 10) - ns_green
-        
-        # Determine phase
-        phase_index = 0 if ns_priority > 0.5 else 1
-        duration = ns_green if phase_index == 0 else ew_green
-        
+        return self._select(iid, nt, et, nr, er)
+
+    def optimized_control(self, iid: str, ns: int, ew: int,
+                          wns: float, wew: float, cong: float):
+        ns, ew = _sanitize(ns, ew)
+        wns, wew = max(0.0, float(wns)), max(0.0, float(wew))
+        c = _clamp(cong, 0.0, 1.0)
+        nu, eu = ns * 0.4 + wns * 0.6, ew * 0.4 + wew * 0.6
+        m = max(nu, eu)
+        np_, ep = (nu / m, eu / m) if m > 0 else (0.5, 0.5)
+        cycle = CYCLE * (0.8 if c > 0.8 else 1.2 if c < 0.3 else 1.0)
+        usable = max(cycle - LOST, 2 * MIN_G)
+        tp = max(np_ + ep, 1e-9)
+        ng = _clamp(usable * (np_ / tp), MIN_G, MAX_G)
+        eg = _clamp(usable * (ep / tp), MIN_G, MAX_G)
         self.optimization_events += 1
-        return phase_index, duration
-    
-    def control_signal(self, intersection_id, vehicle_count_ns, vehicle_count_ew, 
-                      waiting_ns, waiting_ew, current_time, current_congestion):
-        """Main control method that dispatches to appropriate algorithm"""
-        if self.algorithm_type == 'fixed-time':
-            phase, duration = self.fixed_time_control(intersection_id, current_time)
-        elif self.algorithm_type == 'adaptive':
-            phase, duration = self.adaptive_control(intersection_id, vehicle_count_ns, vehicle_count_ew, current_congestion)
-        elif self.algorithm_type == 'optimized':
-            phase, duration = self.optimized_control(
-                intersection_id, vehicle_count_ns, vehicle_count_ew, 
-                waiting_ns, waiting_ew, current_congestion
-            )
+        return self._select(iid, ng, eg, np_, ep)
+
+    def control_signal(self, iid: str, vehicle_count_ns: int = 0,
+                       vehicle_count_ew: int = 0, waiting_ns: float = 0.0,
+                       waiting_ew: float = 0.0, current_time: float = 0.0,
+                       current_congestion: float = 0.0) -> Tuple[int, float]:
+        if self.algorithm_type == "fixed-time":
+            p, d = self.fixed_time_control(iid, current_time)
+        elif self.algorithm_type == "adaptive":
+            p, d = self.adaptive_control(iid, vehicle_count_ns,
+                                         vehicle_count_ew, current_congestion)
         else:
-            phase, duration = 0, 30
-        
-        decision = {
-            'intersection': intersection_id,
-            'phase': phase,
-            'duration': duration,
-            'algorithm': self.algorithm_type
-        }
-        self.phase_decisions.append(decision)
-        return phase, duration
-    
-    def get_metrics(self):
-        """Get algorithm performance metrics"""
+            p, d = self.optimized_control(iid, vehicle_count_ns,
+                                          vehicle_count_ew, waiting_ns,
+                                          waiting_ew, current_congestion)
+        dec = PhaseDecision(iid, p, round(float(d), 2), self.algorithm_type)
+        self.phase_decisions.append(dec)
+        return dec.phase, dec.duration
+
+    def get_metrics(self) -> Dict[str, float]:
+        n = len(self.phase_decisions)
+        avg = sum(d.duration for d in self.phase_decisions) / n if n else 0.0
         return {
-            'algorithm_type': self.algorithm_type,
-            'algorithm_total_decisions': len(self.phase_decisions),
-            'algorithm_optimization_events': self.optimization_events,
-            'algorithm_avg_phase_duration': sum(d['duration'] for d in self.phase_decisions) / max(len(self.phase_decisions), 1) if self.phase_decisions else 0
+            "algorithm_type": self.algorithm_type,
+            "algorithm_total_decisions": n,
+            "algorithm_optimization_events": self.optimization_events,
+            "algorithm_avg_phase_duration": round(avg, 2),
         }
 
+    def _select(self, iid: str, ng: float, eg: float,
+                nr: float, er: float) -> Tuple[int, float]:
+        last = self._last.get(iid)
+        p = 0 if nr >= er else 1
+        if last is not None and p != last and abs(nr - er) < HYST:
+            p = last
+        self._last[iid] = p
+        return p, _clamp(ng if p == 0 else eg, MIN_G, MAX_G)
 
-if __name__ == '__main__':
-    for algo in ['fixed-time', 'adaptive', 'optimized']:
-        print(f"\n=== {algo.upper()} ALGORITHM ===")
-        controller = TrafficControlAlgorithm(algo)
-        
+
+def _clamp(x: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, x))
+
+
+def _sanitize(ns, ew) -> Tuple[int, int]:
+    try:
+        return max(int(ns), 0), max(int(ew), 0)
+    except (TypeError, ValueError):
+        return 0, 0
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    for algo in ("fixed-time", "adaptive", "optimized"):
+        logger.info("=== %s ===", algo.upper())
+        c = TrafficControlAlgorithm(algo)
         for t in range(5):
-            phase, duration = controller.control_signal(
-                'intersection_0',
-                vehicle_count_ns=50,
-                vehicle_count_ew=30,
-                waiting_ns=10,
-                waiting_ew=5,
-                current_time=t*30,
-                current_congestion=0.6
-            )
-            print(f"Time {t*30}s: Phase {phase}, Duration {duration}s")
-        
-        print(f"Metrics: {controller.get_metrics()}")
+            p, d = c.control_signal("intersection_0", 50, 30, 10, 5, t * 30, 0.6)
+            logger.info("t=%ss phase=%s dur=%.1fs", t * 30, p, d)
+        logger.info("Metrics: %s", c.get_metrics())
