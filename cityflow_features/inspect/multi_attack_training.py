@@ -516,6 +516,11 @@ def _smoothstep(t: float) -> float:
 def _scenario_signature_assets(
     latency_index: int,
     loss_index: int,
+    k_min: float = 6.0,
+    k_max: float = 18.0,
+    x0_min: float = 0.15,
+    x0_max: float = 0.35,
+    smoothstep_stress: bool = True,
 ) -> Tuple[float, float, float]:
     """Return logistic ``(L, k, x0)`` for one 8 x 8 stress-grid cell.
 
@@ -542,10 +547,11 @@ def _scenario_signature_assets(
         0.0,
         1.0,
     ))
-    stress = _smoothstep(stress)
+    if smoothstep_stress:
+        stress = _smoothstep(stress)
 
-    k = 6.0 + 12.0 * stress
-    x0 = 0.35 - 0.20 * stress
+    k = k_min + (k_max - k_min) * stress
+    x0 = x0_max - (x0_max - x0_min) * stress
     return (1.0, k, x0)
 
 
@@ -561,6 +567,12 @@ for _latency_index in range(8):
 def _select_scenario_signature(
     lat_p: float,
     pe_p: float,
+    k_min: float = 6.0,
+    k_max: float = 18.0,
+    x0_min: float = 0.15,
+    x0_max: float = 0.35,
+    selection: str = "bilinear",
+    smoothstep_stress: bool = True,
 ) -> LogisticSignature:
     """Bilinear interpolation over the 8 x 8 stress grid.
 
@@ -576,16 +588,26 @@ def _select_scenario_signature(
     j0 = int(math.floor(v))
     i1 = min(7, i0 + 1)
     j1 = min(7, j0 + 1)
+    if selection == "nearest":
+        i0 = min(7, int(round(u)))
+        j0 = min(7, int(round(v)))
+        i1 = i0
+        j1 = j0
+        fu = fv = 0.0
+    elif selection == "floor":
+        i1 = i0
+        j1 = j0
+        fu = fv = 0.0
     fu = u - i0
     fv = v - j0
 
     def _lerp(a: float, b: float, t: float) -> float:
         return a + (b - a) * t
 
-    p00 = _scenario_signature_assets(i0, j0)
-    p10 = _scenario_signature_assets(i1, j0)
-    p01 = _scenario_signature_assets(i0, j1)
-    p11 = _scenario_signature_assets(i1, j1)
+    p00 = _scenario_signature_assets(i0, j0, k_min, k_max, x0_min, x0_max, smoothstep_stress)
+    p10 = _scenario_signature_assets(i1, j0, k_min, k_max, x0_min, x0_max, smoothstep_stress)
+    p01 = _scenario_signature_assets(i0, j1, k_min, k_max, x0_min, x0_max, smoothstep_stress)
+    p11 = _scenario_signature_assets(i1, j1, k_min, k_max, x0_min, x0_max, smoothstep_stress)
 
     def _blend(idx: int) -> float:
         return _lerp(
@@ -627,13 +649,19 @@ def _normalized_logistic(
     )
 
 
-def logistic_threshold_score(value: float, threshold: float) -> float:
+def logistic_threshold_score(
+    value: float,
+    threshold: float,
+    steepness: float = ATTACK_THRESHOLD_STEEPNESS,
+) -> float:
     """Return the logistic activation score for an attack-pressure threshold."""
-    if not math.isfinite(value) or not math.isfinite(threshold):
+    if not all(math.isfinite(item) for item in (value, threshold, steepness)):
         raise ValueError("Threshold inputs must be finite")
+    if steepness <= 0.0:
+        raise ValueError("Threshold steepness must be positive")
     return float(LogisticSignature(
         L=1.0,
-        k=ATTACK_THRESHOLD_STEEPNESS,
+        k=steepness,
         x0=threshold,
     ).evaluate(value))
 
@@ -732,6 +760,12 @@ def encode_attack_factors(
     load_ratio: float,
     latency_budget_ms: float,
     profile_severity: float = 0.0,
+    scenario_k_min: float = 6.0,
+    scenario_k_max: float = 18.0,
+    scenario_x0_min: float = 0.15,
+    scenario_x0_max: float = 0.35,
+    scenario_selection: str = "bilinear",
+    smoothstep_stress: bool = True,
 ) -> float:
     """Encode the dataset attack factors into one attack-pressure scalar [0,1].
 
@@ -773,7 +807,16 @@ def encode_attack_factors(
     )
     # Smoothly select a signature on the (latency, packet-error) plane and
     # evaluate it on the normalized [0, 1] input domain.
-    signature = _select_scenario_signature(lat_p, pe_p)
+    signature = _select_scenario_signature(
+        lat_p,
+        pe_p,
+        k_min=scenario_k_min,
+        k_max=scenario_k_max,
+        x0_min=scenario_x0_min,
+        x0_max=scenario_x0_max,
+        selection=scenario_selection,
+        smoothstep_stress=smoothstep_stress,
+    )
     return _normalized_logistic(
         weighted * ATTACK_PRESSURE_INPUT_SCALE,
         signature,
@@ -873,7 +916,7 @@ def _bounded_float(lo: float, hi: float) -> Callable[[str], float]:
             parsed = float(value)
         except ValueError as exc:
             raise argparse.ArgumentTypeError(f"must be a number, got {value!r}") from exc
-        if not (lo <= parsed <= hi):
+        if not math.isfinite(parsed) or not (lo <= parsed <= hi):
             raise argparse.ArgumentTypeError(f"must be in [{lo}, {hi}], got {parsed}")
         return parsed
     return _check
@@ -893,6 +936,9 @@ def _weights_triplet(value: str) -> Tuple[float, float, float]:
     except ValueError as exc:
         raise argparse.ArgumentTypeError(f"non-numeric weight in {value!r}") from exc
     total = sum(triple)
+    if any(not math.isfinite(weight) or weight < 0.0 for weight in triple):
+        raise argparse.ArgumentTypeError(
+            f"weights must be finite and non-negative, got {value!r}")
     if abs(total - 1.0) > 1e-6:
         raise argparse.ArgumentTypeError(
             f"weights must sum to 1.0, got {total:.6f}")
@@ -943,6 +989,13 @@ def recap_formula(
     reward_avg_return: float,
     congestion_severe_frac: float,
     reward_scale: float = 50.0,
+    component_k: float = 6.0,
+    component_x0: float = 0.5,
+    reward_k: float = 2.0,
+    reward_x0: float = 0.0,
+    weight_reduction: float = 0.40,
+    weight_reward: float = 0.35,
+    weight_congestion: float = 0.25,
 ) -> Dict[str, float]:
     """Compute the model recap score and its components (all in [0,1]).
 
@@ -951,27 +1004,41 @@ def recap_formula(
     Returns a dict with the components, the weighted recap, and the suggested
     feedback adjustments (threshold delta, epsilon multiplier).
     """
-    if not all(math.isfinite(value) for value in (
+    numeric = (
         attack_reduction_frac, reward_avg_return, congestion_severe_frac,
-        reward_scale,
-    )):
+        reward_scale, component_k, component_x0, reward_k, reward_x0,
+        weight_reduction, weight_reward, weight_congestion,
+    )
+    if not all(math.isfinite(value) for value in numeric):
         raise ValueError("Recap inputs must be finite")
     if reward_scale <= 0.0:
         raise ValueError("reward_scale must be greater than zero")
+    weights = (weight_reduction, weight_reward, weight_congestion)
+    if any(weight < 0.0 for weight in weights):
+        raise ValueError("Recap weights must be non-negative")
+    if abs(sum(weights) - 1.0) > 1e-6:
+        raise ValueError("Recap weights must sum to 1.0")
+
+    component_signature = LogisticSignature(
+        L=1.0, k=component_k, x0=component_x0,
+    )
+    reward_signature = LogisticSignature(
+        L=1.0, k=reward_k, x0=reward_x0,
+    )
 
     red = _normalized_logistic(
         min(1.0, max(0.0, attack_reduction_frac)),
-        RECAP_COMPONENT_SIGNATURE,
+        component_signature,
     )
-    rew = float(RECAP_REWARD_SIGNATURE.evaluate(reward_avg_return / reward_scale))
+    rew = float(reward_signature.evaluate(reward_avg_return / reward_scale))
     cong = _normalized_logistic(
         1.0 - min(1.0, max(0.0, congestion_severe_frac)),
-        RECAP_COMPONENT_SIGNATURE,
+        component_signature,
     )
     recap = (
-        RECAP_WEIGHTS["reduction"] * red
-        + RECAP_WEIGHTS["reward"] * rew
-        + RECAP_WEIGHTS["congestion"] * cong
+        weight_reduction * red
+        + weight_reward * rew
+        + weight_congestion * cong
     )
     # Feedback: a high recap -> exploit more (lower threshold, lower epsilon);
     # a low recap -> explore/protect more (higher threshold, higher epsilon).
@@ -1090,6 +1157,29 @@ def train_one_attack(
     episodes, so later episodes improve on earlier ones.
     """
     overrides = overrides or TrainingOverrides()
+    profile_override = overrides.profile_overrides.get(profile.name, {})
+    if profile_override:
+        profile = AttackProfile(
+            name=profile.name,
+            natural_condition=profile.natural_condition,
+            demand_multiplier=profile_override.get(
+                "demand_multiplier", profile.demand_multiplier),
+            snr_db=profile_override.get("snr_db", profile.snr_db),
+            latency_budget_ms=profile_override.get(
+                "latency_budget_ms", profile.latency_budget_ms),
+            tau_s=profile_override.get("tau_s", overrides.tau_s),
+            decel_ms2=profile_override.get("decel_ms2", overrides.decel_ms2),
+        )
+    else:
+        profile = AttackProfile(
+            name=profile.name,
+            natural_condition=profile.natural_condition,
+            demand_multiplier=profile.demand_multiplier,
+            snr_db=profile.snr_db,
+            latency_budget_ms=profile.latency_budget_ms,
+            tau_s=overrides.tau_s,
+            decel_ms2=overrides.decel_ms2,
+        )
     rows = _read_rows(dataset_path)[:max_steps]
     n_total = num_intersections
     n_agent = min(n_total, int(round(agent_ratio * n_total)))
@@ -1109,7 +1199,13 @@ def train_one_attack(
     closure = ObjectClosureParameters()
     congestion = CongestionStateSpace()
     algo = TrafficControlAlgorithm(algorithm_type)
-    reward_calc = RewardCalculator(n_total)
+    reward_calc = RewardCalculator(
+        n_total,
+        weights={
+            "queue": overrides.reward_queue_weight,
+            "wait": overrides.reward_stopped_weight,
+        },
+    )
     action_space = ActionSpace(
         num_intersections=n_total, num_phases=4,
         mode="discrete_phase", seed=seed,
@@ -1196,6 +1292,12 @@ def train_one_attack(
                     latency_ms, valid, residual_ber, pkt_err, snr_db,
                     load_ratio, profile.latency_budget_ms,
                     profile_severity=profile_severity(profile),
+                    scenario_k_min=overrides.scenario_k_min,
+                    scenario_k_max=overrides.scenario_k_max,
+                    scenario_x0_min=overrides.scenario_x0_min,
+                    scenario_x0_max=overrides.scenario_x0_max,
+                    scenario_selection=overrides.scenario_selection,
+                    smoothstep_stress=overrides.smoothstep_stress,
                 )
                 attack_pressure_sum += attack_pressure
                 ep_attack_pressure_sum += attack_pressure
@@ -1250,7 +1352,11 @@ def train_one_attack(
                 # When the encoded attack pressure reaches the (recap-tuned)
                 # threshold, the action space emits a phase-switch action.
                 attack_active = (
-                    logistic_threshold_score(attack_pressure, thr) >= 0.5
+                    logistic_threshold_score(
+                        attack_pressure,
+                        thr,
+                        overrides.attack_threshold_steepness,
+                    ) >= 0.5
                 )
                 threshold_action = []
                 for i in range(n_total):
@@ -1377,7 +1483,19 @@ def train_one_attack(
                     if ep_attack_pressure_sum > 1e-9 else 0.0
                 )
                 ep_reward_avg = ep_reward_return / max(1, ep_steps * n_total)
-                recap = recap_formula(ep_reduction_frac, ep_reward_avg, ep_severe)
+                recap = recap_formula(
+                    ep_reduction_frac,
+                    ep_reward_avg,
+                    ep_severe,
+                    reward_scale=overrides.recap_reward_scale,
+                    component_k=overrides.recap_component_k,
+                    component_x0=overrides.recap_component_x0,
+                    reward_k=overrides.recap_reward_k,
+                    reward_x0=overrides.recap_reward_x0,
+                    weight_reduction=overrides.recap_weight_reduction,
+                    weight_reward=overrides.recap_weight_reward,
+                    weight_congestion=overrides.recap_weight_congestion,
+                )
                 recap_sum += recap["recap"]
                 recap_reward_norm_sum += recap["reward_norm"]
                 recap_congestion_sum += recap["congestion"]
@@ -1419,7 +1537,19 @@ def train_one_attack(
         recap_rew = recap_reward_norm_sum / episodes
         recap_cong = recap_congestion_sum / episodes
     else:
-        single = recap_formula(reduction_frac, reward_metrics["reward_avg_episode_return"], severe_frac)
+        single = recap_formula(
+            reduction_frac,
+            reward_metrics["reward_avg_episode_return"],
+            severe_frac,
+            reward_scale=overrides.recap_reward_scale,
+            component_k=overrides.recap_component_k,
+            component_x0=overrides.recap_component_x0,
+            reward_k=overrides.recap_reward_k,
+            reward_x0=overrides.recap_reward_x0,
+            weight_reduction=overrides.recap_weight_reduction,
+            weight_reward=overrides.recap_weight_reward,
+            weight_congestion=overrides.recap_weight_congestion,
+        )
         recap_score = single["recap"]
         recap_rew = single["reward_norm"]
         recap_cong = single["congestion"]
@@ -1966,9 +2096,38 @@ def main(argv: Optional[List[str]] = None) -> int:
                 parser.error(
                     f"--profile-overrides[{name!r}]: unknown field(s) "
                     f"{', '.join(sorted(bad))}")
-            profile_overrides[name] = {
-                k: float(v) for k, v in overrides_dict.items()
-            }
+            parsed_overrides: Dict[str, float] = {}
+            for key, raw_value in overrides_dict.items():
+                try:
+                    parsed = float(raw_value)
+                except (TypeError, ValueError):
+                    parser.error(
+                        f"--profile-overrides[{name!r}].{key}: "
+                        f"must be a number")
+                if not math.isfinite(parsed):
+                    parser.error(
+                        f"--profile-overrides[{name!r}].{key}: "
+                        f"must be finite")
+                parsed_overrides[key] = parsed
+            if ("demand_multiplier" in parsed_overrides
+                    and parsed_overrides["demand_multiplier"] <= 0.0):
+                parser.error(
+                    f"--profile-overrides[{name!r}].demand_multiplier "
+                    "must be > 0")
+            if ("latency_budget_ms" in parsed_overrides
+                    and parsed_overrides["latency_budget_ms"] <= 0.0):
+                parser.error(
+                    f"--profile-overrides[{name!r}].latency_budget_ms "
+                    "must be > 0")
+            if ("tau_s" in parsed_overrides
+                    and parsed_overrides["tau_s"] <= 0.0):
+                parser.error(
+                    f"--profile-overrides[{name!r}].tau_s must be > 0")
+            if ("decel_ms2" in parsed_overrides
+                    and parsed_overrides["decel_ms2"] <= 0.0):
+                parser.error(
+                    f"--profile-overrides[{name!r}].decel_ms2 must be > 0")
+            profile_overrides[name] = parsed_overrides
 
     # ---- 4. Cross-flag sanity checks argparse cannot express -----------
     if args.scenario_k_max < args.scenario_k_min:
