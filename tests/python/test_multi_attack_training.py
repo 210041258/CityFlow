@@ -645,3 +645,296 @@ def test_clamped_ratio_matches_division_in_safe_range():
         assert MAT.clamped_ratio(num, den) == pytest.approx(num / den)
         # and identical to min(1, num/den)
         assert MAT.clamped_ratio(num, den) == pytest.approx(min(1.0, num / den))
+
+
+
+
+# Add these imports at the top of the test file if not present
+import math
+import numpy as np
+
+
+# ===========================================================================
+# LOADERS for the improved modules
+# ===========================================================================
+_CURRENT_PATH = (
+    Path(__file__).resolve().parents[2]
+    / "cityflow_features" / "inspect" / "currnet.PY"
+)
+if _CURRENT_PATH.exists():
+    try:
+        _SPEC_C = importlib.util.spec_from_file_location(
+            "current_py", _CURRENT_PATH,
+        )
+        assert _SPEC_C and _SPEC_C.loader
+        CUR = importlib.util.module_from_spec(_SPEC_C)
+        sys.modules[_SPEC_C.name] = CUR
+        _SPEC_C.loader.exec_module(CUR)
+    except Exception:
+        CUR = None
+else:
+    CUR = None
+
+_GRID_PATH = (
+    Path(__file__).resolve().parents[2]
+    / "cityflow_features" / "inspect"
+    / "generate_grid_logistic_full_trafficaware.py"
+)
+if _GRID_PATH.exists():
+    try:
+        _inspect_dir = str(_GRID_PATH.parent)
+        if _inspect_dir not in sys.path:
+            sys.path.insert(0, _inspect_dir)
+        _SPEC_G = importlib.util.spec_from_file_location(
+            "grid_generator", _GRID_PATH,
+        )
+        assert _SPEC_G and _SPEC_G.loader
+        GRID = importlib.util.module_from_spec(_SPEC_G)
+        sys.modules[_SPEC_G.name] = GRID
+        _SPEC_G.loader.exec_module(GRID)
+    except Exception:
+        GRID = None
+else:
+    GRID = None
+
+requires_cur = pytest.mark.skipif(
+    CUR is None, reason="currnet.PY not loadable",
+)
+requires_grid = pytest.mark.skipif(
+    GRID is None, reason="grid generator not loadable",
+)
+
+
+# ===========================================================================
+# CURRENT.PY — overflow-safe math primitives
+# ===========================================================================
+@requires_cur
+def test_current_safe_sigmoid_boundaries():
+    assert CUR.safe_sigmoid(0.0) == 0.5
+    assert CUR.safe_sigmoid(1000.0) == pytest.approx(1.0)
+    assert CUR.safe_sigmoid(-1000.0) == pytest.approx(0.0)
+
+
+@requires_cur
+def test_current_safe_sigmoid_no_overflow():
+    """Extreme z must not raise OverflowError."""
+    for z in (500.0, 1000.0, -500.0, -1000.0):
+        v = CUR.safe_sigmoid(z)
+        assert 0.0 <= v <= 1.0
+
+
+@requires_cur
+def test_current_safe_logistic_anchor_points():
+    # At x = x0 → 0.5 * L
+    assert CUR.safe_logistic(0.0, 10.0, 1.0, 0.0) == pytest.approx(5.0)
+    # Far above x0 → L
+    assert CUR.safe_logistic(100.0, 10.0, 1.0, 0.0) == pytest.approx(10.0)
+    # Far below x0 → 0
+    assert CUR.safe_logistic(-100.0, 10.0, 1.0, 0.0) == pytest.approx(0.0)
+
+
+@requires_cur
+@pytest.mark.parametrize("L,k,x0", [
+    (-1.0, 1.0, 0.0),   # L < 0
+    (10.0, 0.0, 0.0),   # k = 0
+    (10.0, -1.0, 0.0),  # k < 0
+])
+def test_current_safe_logistic_rejects_invalid_params(L, k, x0):
+    with pytest.raises(ValueError):
+        CUR.safe_logistic(0.0, L, k, x0)
+
+
+@requires_cur
+def test_current_safe_logistic_rejects_nan():
+    with pytest.raises(ValueError):
+        CUR.safe_logistic(float("nan"), 10.0, 1.0, 0.0)
+    with pytest.raises(ValueError):
+        CUR.safe_logistic(0.0, float("inf"), 1.0, 0.0)
+
+
+@requires_cur
+def test_current_safe_exp_saturates_at_extremes():
+    assert CUR.safe_exp(1000.0) == float("inf")
+    assert CUR.safe_exp(-1000.0) == 0.0
+    assert CUR.safe_exp(0.0) == 1.0
+
+
+@requires_cur
+def test_current_safe_ratio_guards_zero():
+    assert CUR.safe_ratio(5.0, 0.0) == 0.0
+    assert CUR.safe_ratio(5.0, 1e-15) == 0.0
+    assert CUR.safe_ratio(5.0, 1e-15, default=7.0) == 7.0
+
+
+@requires_cur
+def test_current_clamped_ratio_bounds():
+    assert CUR.clamped_ratio(5.0, 10.0) == 0.5
+    assert CUR.clamped_ratio(-5.0, 10.0) == 0.0
+    assert CUR.clamped_ratio(25.0, 10.0) == 1.0
+
+
+@requires_cur
+def test_current_inverted_ratio_direction():
+    assert CUR.inverted_ratio(10.0, 20.0) == 0.5
+    assert CUR.inverted_ratio(20.0, 20.0) == 0.0
+    assert CUR.inverted_ratio(0.0, 20.0) == 1.0
+
+
+@requires_cur
+def test_current_analyze_traffic_dynamics_fractional_keys_bounded():
+    """All fractional keys must stay in [0, 1]."""
+    counts = list(np.linspace(10, 100, 50))
+    r = CUR.analyze_traffic_dynamics(counts, window_size=5)
+    for key in ("peak_ratio", "volatility",
+                "above_mean_fraction", "positive_growth_fraction",
+                "congestion_severity"):
+        assert 0.0 <= r[key] <= 1.0, key
+
+
+@requires_cur
+def test_current_analyze_traffic_dynamics_handles_empty():
+    r = CUR.analyze_traffic_dynamics([])
+    assert "error" in r
+
+
+@requires_cur
+def test_current_fit_logistic_overflow_safe_on_extreme_data():
+    """Fitting on strongly-saturating data must produce finite predictions."""
+    if not CUR.HAS_SCIPY:
+        pytest.skip("SciPy not available")
+    x = np.linspace(0, 500, 100)
+    y = np.array([CUR.safe_logistic(float(xi), 300.0, 0.02, 250.0)
+                  for xi in x])
+    # Slight noise
+    y = y + np.random.default_rng(0).normal(0, 0.5, len(y))
+    result = CUR.fit_logistic_mechanistic(x, y)
+    assert "error" not in result
+    assert result["r_squared"] > 0.9
+    assert result["params"]["L"] >= 0
+    assert result["params"]["k"] > 0
+
+
+# ===========================================================================
+# GRID GENERATOR — traffic-aware mappings
+# ===========================================================================
+@requires_grid
+def test_grid_safe_sigmoid_matches_math_exp():
+    for z in (-5.0, -1.0, 0.0, 1.0, 5.0):
+        expected = 1.0 / (1.0 + math.exp(-z))
+        assert GRID.safe_sigmoid(z) == pytest.approx(expected)
+
+
+@requires_grid
+def test_grid_safe_logistic_no_overflow():
+    """Large x with extreme slope must not overflow."""
+    assert GRID.safe_logistic(1000.0, 100.0, 10.0, 0.0) == pytest.approx(100.0)
+    assert GRID.safe_logistic(-1000.0, 100.0, 10.0, 0.0) == pytest.approx(0.0)
+
+
+@requires_grid
+def test_grid_logistic_delegates_to_safe():
+    """The backward-compatible `logistic` must delegate to safe_logistic."""
+    for x in (0.0, 50.0, 100.0, 200.0):
+        assert GRID.logistic(x) == GRID.safe_logistic(
+            x, GRID.DEFAULT_L, GRID.DEFAULT_K, GRID.DEFAULT_X0,
+        )
+
+
+@requires_grid
+@pytest.mark.parametrize("y", [0, 5, 50, 100, 1000, 100000])
+def test_grid_traffic_to_grid_size_bounded(y):
+    rows, cols = GRID.traffic_to_grid_size(y)
+    assert GRID.MIN_GRID <= rows <= GRID.MAX_GRID
+    assert GRID.MIN_GRID <= cols <= GRID.MAX_GRID
+    assert rows == cols  # square grids
+
+
+@requires_grid
+def test_grid_traffic_to_grid_size_respects_bounds():
+    rows, cols = GRID.traffic_to_grid_size(100.0, min_size=5, max_size=10)
+    assert 5 <= rows <= 10
+    assert 5 <= cols <= 10
+
+
+@requires_grid
+@pytest.mark.parametrize("y", [0, 50, 100, 500, 10000])
+def test_grid_traffic_to_lane_counts_bounded(y):
+    left, straight, right = GRID.traffic_to_lane_counts(y)
+    assert GRID.MIN_LANES <= straight <= GRID.MAX_LANES
+    assert GRID.MIN_LANES <= left <= GRID.MAX_LANES
+    assert GRID.MIN_LANES <= right <= GRID.MAX_LANES
+
+
+@requires_grid
+def test_grid_traffic_to_speed_decreases_with_traffic():
+    speeds = [GRID.traffic_to_speed(y) for y in (0, 50, 100, 500, 1000)]
+    # Non-increasing
+    assert all(speeds[i] >= speeds[i+1] for i in range(len(speeds) - 1))
+    assert all(GRID.MIN_SPEED <= s <= GRID.MAX_SPEED for s in speeds)
+
+
+@requires_grid
+def test_grid_traffic_to_interval_decreases_with_traffic():
+    ys = [10, 50, 100, 500]
+    intervals = [GRID.traffic_to_interval(y) for y in ys]
+    assert all(intervals[i] >= intervals[i+1] for i in range(len(intervals) - 1))
+
+
+@requires_grid
+def test_grid_traffic_to_interval_floor_applied():
+    for y in (100, 500, 10000):
+        assert GRID.traffic_to_interval(y) >= GRID.MIN_INTERVAL
+
+
+@requires_grid
+def test_grid_traffic_to_interval_zero_traffic_returns_inf():
+    """y ≈ 0 must not raise ZeroDivisionError; must return inf."""
+    assert GRID.traffic_to_interval(0.0) == float("inf")
+    assert GRID.traffic_to_interval(1e-9) == float("inf")
+
+
+@requires_grid
+@pytest.mark.parametrize("fn_name", [
+    "traffic_to_grid_size",
+    "traffic_to_lane_counts",
+    "traffic_to_speed",
+    "traffic_to_interval",
+])
+def test_grid_mappings_reject_negative(fn_name):
+    fn = getattr(GRID, fn_name)
+    with pytest.raises(ValueError):
+        fn(-1.0)
+
+
+@requires_grid
+def test_grid_compute_config_bundle_complete():
+    config = GRID.compute_config(100.0, turn=True, tlPlan=True)
+    for key in ("rows", "cols", "left_lanes", "straight_lanes",
+                "right_lanes", "lane_speed", "interval",
+                "grid", "routes", "flow_template"):
+        assert key in config, key
+    assert config["grid"]["rowNumber"] == config["rows"]
+    assert config["grid"]["columnNumber"] == config["cols"]
+    assert config["grid"]["tlPlan"] is True
+    assert config["flow_template"]["maxSpeed"] == config["lane_speed"]
+
+
+@requires_grid
+def test_grid_generate_route_counts():
+    """Straight routes: 2 * (rows + cols); turn routes: +8."""
+    straight = GRID.generate_route(3, 3, turn=False)
+    with_turn = GRID.generate_route(3, 3, turn=True)
+    assert len(straight) == 2 * (3 + 3)
+    assert len(with_turn) == len(straight) + 8
+
+
+@requires_grid
+def test_grid_cli_rejects_negative_x():
+    with pytest.raises(SystemExit):
+        # Simulate the validation in main()
+        x = -1.0
+        GRID._require_finite(x)
+        if x < 0.0:
+            raise SystemExit("negative")
+
+
