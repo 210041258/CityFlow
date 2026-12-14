@@ -27,6 +27,10 @@ V2X->V2V signalling + attack-factor encoding to the action-space threshold):
   6. RewardCalculator scores every step; results aggregate to CSV + console.
 
 Runnable as a script or importable (`run_multi_attack_training`).
+
+The ratio (`q/c`, `g/C`, `latency/budget`, `snr/20`, `(20 - snr_db)/20`) and
+power ("factorial": `v^2`, `X^beta`, `(1 - g)^2`) primitives are extracted
+into standalone functions so each formula can be unit-tested in isolation.
 """
 
 from __future__ import annotations
@@ -37,14 +41,10 @@ import json
 import math
 import os
 import sys
-from dataclasses import dataclass
-from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, TypeVar, cast
-
-
-# the top-of-file import block:
 from dataclasses import dataclass, field
-from typing import Callable  # alongside the existing typing imports
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar, cast
+
 
 # Avoid nested BLAS worker pools alongside the DQN's own intersection workers.
 for _thread_var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
@@ -400,6 +400,85 @@ except ModuleNotFoundError as exc:
 
 
 # ============================================================
+# SEPARATED RATIO / POWER ("FACTORIAL") PRIMITIVES
+# ============================================================
+# The training loop inlines many ratio (`q/c`, `g/C`, `latency/budget`,
+# `snr/20`, `(20 - snr_db)/20`) and power ("factorial": `v^2`, `X^beta`,
+# `(1 - g)^2`) operations. Extracting them as standalone primitives keeps
+# the formulas readable and lets each one be unit-tested in isolation.
+
+def _require_finite(*values: float) -> None:
+    """Raise ``ValueError`` if any input is NaN or ±inf.
+
+    Called by every primitive so a corrupt dataset row cannot silently poison
+    the reward or action-space threshold.
+    """
+    for value in values:
+        if not math.isfinite(value):
+            raise ValueError(f"Expected finite value, got {value!r}")
+
+
+def clamp_unit(value: float) -> float:
+    """Clamp a finite value into ``[0, 1]``.
+
+    Rejects NaN/Inf so a corrupt dataset row cannot silently poison the
+    reward or the action-space threshold.
+    """
+    _require_finite(value)
+    return min(1.0, max(0.0, value))
+
+
+def safe_ratio(
+    numerator: float,
+    denominator: float,
+    default: float = 0.0,
+) -> float:
+    """Return ``numerator / denominator``, guarding against tiny denominators.
+
+    ``default`` is returned when ``|denominator| < 1e-12`` so a zero-capacity
+    edge case cannot raise ``ZeroDivisionError`` or return ``inf``.
+    """
+    _require_finite(numerator, denominator)
+    if abs(denominator) < 1e-12:
+        return default
+    return numerator / denominator
+
+
+def clamped_ratio(numerator: float, denominator: float) -> float:
+    """Return ``numerator / denominator`` clipped to ``[0, 1]``."""
+    return clamp_unit(safe_ratio(numerator, denominator))
+
+
+def inverted_ratio(value: float, reference: float) -> float:
+    """Return ``1 - clamp(value / reference)`` in ``[0, 1]``.
+
+    Used for metrics where a *lower* raw value means *higher* pressure
+    (e.g. SNR: 0 dB is worse than 20 dB).
+    """
+    if reference <= 0.0:
+        raise ValueError(f"Reference must be positive, got {reference}")
+    return 1.0 - clamped_ratio(value, reference)
+
+
+def safe_power(base: float, exponent: float) -> float:
+    """Compute ``base ** exponent`` with guards for NaN and negative bases.
+
+    Integer exponents are permitted for negative bases (``(-2)**2 == 4``);
+    fractional exponents on negative bases raise because the result would be
+    complex rather than a real traffic quantity.
+    """
+    _require_finite(base, exponent)
+    if base < 0.0:
+        if exponent == int(exponent):
+            return base ** int(exponent)
+        raise ValueError(
+            f"Negative base {base!r} cannot be raised to non-integer "
+            f"exponent {exponent!r}"
+        )
+    return base ** exponent
+
+
+# ============================================================
 # 1. ATTACK PROFILES
 # ============================================================
 @dataclass(frozen=True)
@@ -717,14 +796,15 @@ def generate_attack_datasets(
 # ============================================================
 def safe_braking_gap(speed_ms: float, tau_s: float, decel_ms2: float) -> float:
     """d = v*tau + v^2 / (2*a)  (reaction distance + braking distance)."""
+    if decel_ms2 <= 0.0:
+        raise ValueError(f"decel_ms2 must be positive, got {decel_ms2}")
     v = max(0.0, speed_ms)
-    return v * tau_s + (v ** 2) / (2.0 * decel_ms2)
+    return v * tau_s + safe_power(v, 2.0) / (2.0 * decel_ms2)
 
 
 def degree_of_saturation(total_queue: float, capacity: float) -> float:
-    """X = q / c  (demand-to-capacity ratio)."""
-    c = max(1e-6, capacity)
-    return max(0.0, total_queue) / c
+    """X = q / c  (demand-to-capacity ratio; may exceed 1 when oversaturated)."""
+    return max(0.0, safe_ratio(max(0.0, total_queue), max(1e-6, capacity)))
 
 
 def green_fraction(phases: List[int] | List[float]) -> float:
@@ -732,23 +812,65 @@ def green_fraction(phases: List[int] | List[float]) -> float:
     if not phases:
         return 0.0
     green = sum(1 for p in phases if int(p) % 2 == 0)
-    return green / len(phases)
+    return clamped_ratio(green, len(phases))
 
 
 def webster_uniform_delay(x: float, g_over_c: float, cycle: float = CYCLE_LENGTH_S) -> float:
     """d1 = 0.5*C*(1 - g/C)^2 / (1 - min(1,X)*(g/C))."""
-    g = min(1.0, max(0.0, g_over_c))
-    xc = min(1.0, max(0.0, x))
+    g = clamp_unit(g_over_c)
+    xc = clamp_unit(x)
     denom = 1.0 - xc * g
     if denom <= 1e-6:
         return float("inf")
-    return 0.5 * cycle * (1.0 - g) ** 2 / denom
+    return 0.5 * cycle * safe_power(1.0 - g, 2.0) / denom
 
 
 def bpr_volume_delay(x: float, t0: float = 1.0,
                      alpha: float = BPR_ALPHA, beta: float = BPR_BETA) -> float:
     """t = t0 * (1 + alpha * X^beta)."""
-    return t0 * (1.0 + alpha * (max(0.0, x) ** beta))
+    return t0 * (1.0 + alpha * safe_power(max(0.0, x), beta))
+
+
+def speed_from_saturation(saturation: float, free_flow_speed_ms: float) -> float:
+    """Reduce free-flow speed proportionally to saturation, floored at 10%.
+
+    Matches the inline ``free_flow * max(0.1, 1.0 - 0.5 * min(1.0, x))``
+    expression from the training loop.
+    """
+    x = clamp_unit(saturation)
+    return free_flow_speed_ms * max(0.1, 1.0 - 0.5 * x)
+
+
+# ---- per-factor pressure helpers (extracted from encode_attack_factors) ----
+def latency_pressure(latency_ms: float, budget_ms: float) -> float:
+    """Latency-budget ratio in [0, 1]; 1 means the budget is exhausted."""
+    return clamped_ratio(latency_ms, max(1e-6, budget_ms))
+
+
+def validity_pressure(valid: bool) -> float:
+    """0 when the datagram is valid, 1 when it is not."""
+    return 0.0 if valid else 1.0
+
+
+def ber_pressure(residual_ber: float) -> float:
+    """Log-scale BER pressure: 0 at 1e-6, 1 at 1e-1."""
+    log_ber = math.log10(max(residual_ber, 1e-6))
+    return clamp_unit((log_ber + 6.0) / 5.0)
+
+
+def packet_error_pressure(packet_error_prob: float) -> float:
+    """Packet-error probability clamped to [0, 1]."""
+    return clamp_unit(packet_error_prob)
+
+
+def snr_pressure(snr_db: float) -> float:
+    """SNR pressure: 0 at 20 dB or better, 1 at 0 dB or worse."""
+    return inverted_ratio(snr_db, 20.0)
+
+
+def load_pressure(total_queue: float, capacity: float) -> float:
+    """Load ratio q/c clamped to [0, 1]."""
+    return clamped_ratio(total_queue, max(1e-6, capacity))
 
 
 def encode_attack_factors(
@@ -781,20 +903,13 @@ def encode_attack_factors(
     logistic shape actually discriminates between low-stress and high-stress
     attack regimes (instead of saturating the whole input range).
     """
-    # latency pressure: 0 at 0ms, 1 at/above the budget
-    lat_p = min(1.0, max(0.0, latency_ms / max(1e-6, latency_budget_ms)))
-    # validity pressure
-    val_p = 0.0 if valid else 1.0
-    # BER pressure (log-ish): 0 at 1e-6, 1 at 1e-1
-    ber_p = min(1.0, max(0.0, (math.log10(max(residual_ber, 1e-6)) + 6) / 5))
-    # packet error pressure
-    pe_p = min(1.0, max(0.0, packet_error_prob))
-    # SNR pressure: 0 at 20dB, 1 at 0dB
-    snr_p = min(1.0, max(0.0, (20.0 - snr_db) / 20.0))
-    # load pressure
-    load_p = min(1.0, max(0.0, load_ratio))
-    # inherent attack-profile severity (0..1)
-    sev_p = min(1.0, max(0.0, profile_severity))
+    lat_p = latency_pressure(latency_ms, latency_budget_ms)
+    val_p = validity_pressure(valid)
+    ber_p = ber_pressure(residual_ber)
+    pe_p = packet_error_pressure(packet_error_prob)
+    snr_p = snr_pressure(snr_db)
+    load_p = clamp_unit(load_ratio)
+    sev_p = clamp_unit(profile_severity)
 
     weighted = (
         0.25 * lat_p
@@ -805,8 +920,6 @@ def encode_attack_factors(
         + 0.05 * load_p
         + 0.20 * sev_p
     )
-    # Smoothly select a signature on the (latency, packet-error) plane and
-    # evaluate it on the normalized [0, 1] input domain.
     signature = _select_scenario_signature(
         lat_p,
         pe_p,
@@ -823,6 +936,7 @@ def encode_attack_factors(
         input_min=0.0,
         input_max=ATTACK_PRESSURE_INPUT_SCALE,
     )
+
 
 @dataclass(frozen=True)
 class TrainingOverrides:
@@ -889,6 +1003,7 @@ class TrainingOverrides:
     # Scale-preset intersection counts (allows --small-size, --mid-size, …)
     scale_presets: Dict[str, int] = field(
         default_factory=lambda: dict(SCALE_PRESETS))
+
 
 def _positive_float(value: str) -> float:
     try:
@@ -959,16 +1074,17 @@ def _explicit_long_options(argv: List[str]) -> List[str]:
     flag was given explicitly.
     """
     return [tok[2:].split("=", 1)[0] for tok in argv if tok.startswith("--")]
-    
+
+
 def profile_severity(profile: AttackProfile) -> float:
     """Inherent harshness of an attack profile in [0,1].
 
     Combines channel degradation (SNR) and demand abnormality so that
     jamming/dos (low SNR, altered demand) score higher than replay_burst.
     """
-    snr_sev = min(1.0, max(0.0, (20.0 - profile.snr_db) / 20.0))
-    demand_sev = min(1.0, abs(profile.demand_multiplier - 1.0) / 0.5)
-    return min(1.0, 0.6 * snr_sev + 0.4 * demand_sev)
+    snr_sev = inverted_ratio(profile.snr_db, 20.0)
+    demand_sev = clamp_unit(abs(profile.demand_multiplier - 1.0) / 0.5)
+    return clamp_unit(0.6 * snr_sev + 0.4 * demand_sev)
 
 
 # ============================================================
@@ -1027,12 +1143,13 @@ def recap_formula(
     )
 
     red = _normalized_logistic(
-        min(1.0, max(0.0, attack_reduction_frac)),
+        clamp_unit(attack_reduction_frac),
         component_signature,
     )
-    rew = float(reward_signature.evaluate(reward_avg_return / reward_scale))
+    rew = float(reward_signature.evaluate(
+        safe_ratio(reward_avg_return, reward_scale)))
     cong = _normalized_logistic(
-        1.0 - min(1.0, max(0.0, congestion_severe_frac)),
+        1.0 - clamp_unit(congestion_severe_frac),
         component_signature,
     )
     recap = (
@@ -1259,20 +1376,24 @@ def train_one_attack(
             for step, row in enumerate(rows):
                 raw_queues = json.loads(row["Queues_Per_Intersection"])
                 queues = _tile([float(q) for q in raw_queues], n_total)
-                phases = _tile([int(p) for p in json.loads(row["Phases_Per_Intersection"])], n_total)
-                total_queue = float(row["Total_Queue"]) * (n_total / max(1, len(raw_queues)))
+                phases = _tile(
+                    [int(p) for p in json.loads(row["Phases_Per_Intersection"])],
+                    n_total,
+                )
+                total_queue = float(row["Total_Queue"]) * (
+                    safe_ratio(n_total, max(1, len(raw_queues)), 1.0))
                 latency_ms = float(row["Crypto_Latency_MS"])
                 valid = row["Datagram_Valid"].strip().lower() == "true"
                 residual_ber = float(row["Residual_BER"])
                 pkt_err = float(row["Packet_Error_Prob"])
-                snr_db = float(row["SNR_dB"])
+                snr_db = float(row["SNR_DB"])
                 if valid:
                     valid_rows += 1
 
                 # --- enclose parameters from the dataset row ---
                 x = degree_of_saturation(total_queue, capacity * n_total)
                 g_over_c = green_fraction(phases)
-                speed = overrides.free_flow_speed_ms * max(0.1, 1.0 - 0.5 * min(1.0, x))
+                speed = speed_from_saturation(x, overrides.free_flow_speed_ms)
                 gap = safe_braking_gap(speed, profile.tau_s, profile.decel_ms2)
                 d1 = webster_uniform_delay(x, g_over_c, overrides.cycle_length_s)
                 bpr = bpr_volume_delay(
@@ -1287,7 +1408,7 @@ def train_one_attack(
                 bpr_sum += bpr
 
                 # --- encode attack factors -> attack pressure scalar ---
-                load_ratio = total_queue / (capacity * n_total)
+                load_ratio = safe_ratio(total_queue, capacity * n_total)
                 attack_pressure = encode_attack_factors(
                     latency_ms, valid, residual_ber, pkt_err, snr_db,
                     load_ratio, profile.latency_budget_ms,
@@ -1426,7 +1547,8 @@ def train_one_attack(
 
                 # Only an actual agent phase change during an active attack
                 # counts as mitigation; the configured agent share alone does not.
-                reduction = attack_pressure * mitigated_intersections / n_total
+                reduction = attack_pressure * clamped_ratio(
+                    mitigated_intersections, n_total)
                 reduction_sum += reduction
                 ep_reduction_sum += reduction
                 exposure_sum += attack_pressure - reduction
@@ -1478,11 +1600,10 @@ def train_one_attack(
                 )
 
                 # Normalize reward across the episode's intersections and steps.
-                ep_reduction_frac = (
-                    ep_reduction_sum / ep_attack_pressure_sum
-                    if ep_attack_pressure_sum > 1e-9 else 0.0
-                )
-                ep_reward_avg = ep_reward_return / max(1, ep_steps * n_total)
+                ep_reduction_frac = safe_ratio(
+                    ep_reduction_sum, ep_attack_pressure_sum)
+                ep_reward_avg = safe_ratio(
+                    ep_reward_return, max(1, ep_steps * n_total))
                 recap = recap_formula(
                     ep_reduction_frac,
                     ep_reward_avg,
@@ -1528,8 +1649,8 @@ def train_one_attack(
     mean_pressure = attack_pressure_sum / n
     mean_exposure = exposure_sum / n
     mean_reduction = reduction_sum / n
-    reduction_frac = (mean_reduction / mean_pressure) if mean_pressure > 1e-9 else 0.0
-    residual_frac = (mean_exposure / mean_pressure) if mean_pressure > 1e-9 else 0.0
+    reduction_frac = safe_ratio(mean_reduction, mean_pressure)
+    residual_frac = safe_ratio(mean_exposure, mean_pressure)
 
     # episode-averaged recap (falls back to a single computed recap)
     if episodes > 1 and feedback:
@@ -1697,7 +1818,7 @@ def run_multi_attack_training(
     scale). ``episodes`` > 1 enables the model-recap feedback loop.
     """
     overrides = overrides or TrainingOverrides()
-    agent_ratio = min(1.0, max(0.0, agent_ratio))
+    agent_ratio = clamp_unit(agent_ratio)
     scale_list = scales or [scale]
     unknown_scales = [sc for sc in scale_list if sc not in overrides.scale_presets]
     if unknown_scales:
@@ -1769,6 +1890,16 @@ def _positive_int(value: str) -> int:
     return parsed
 
 
+def _non_negative_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be an integer") from exc
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("must be >= 0")
+    return parsed
+
+
 def _agent_ratio(value: str) -> float:
     try:
         parsed = float(value)
@@ -1790,6 +1921,18 @@ def _parse_scales(value: str) -> List[str]:
             f"choose from {', '.join(SCALE_PRESETS)}"
         )
     return list(dict.fromkeys(requested))
+
+
+def _creatable_path(value: str) -> Path:
+    """Accept a path whose parent directory (or nearest existing ancestor) exists."""
+    path = Path(value)
+    parent = path.parent
+    while not parent.exists() and parent != parent.parent:
+        parent = parent.parent
+    if not parent.is_dir():
+        raise argparse.ArgumentTypeError(
+            f"no existing ancestor directory for {path} (nearest: {parent})")
+    return path
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -2014,27 +2157,6 @@ def _build_parser() -> argparse.ArgumentParser:
                      help="CSV dialect for the results file")
     return p
 
-
-def _non_negative_int(value: str) -> int:
-    try:
-        parsed = int(value)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError("must be an integer") from exc
-    if parsed < 0:
-        raise argparse.ArgumentTypeError("must be >= 0")
-    return parsed
-
-
-def _creatable_path(value: str) -> Path:
-    """Accept a path whose parent directory (or nearest existing ancestor) exists."""
-    path = Path(value)
-    parent = path.parent
-    while not parent.exists() and parent != parent.parent:
-        parent = parent.parent
-    if not parent.is_dir():
-        raise argparse.ArgumentTypeError(
-            f"no existing ancestor directory for {path} (nearest: {parent})")
-    return path
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = _build_parser()
