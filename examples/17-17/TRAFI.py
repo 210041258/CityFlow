@@ -1,222 +1,222 @@
-# TRAFI - Traffic Flow Simulator 
+# TRAFI - Traffic Flow Simulator (17x17-grid-ready, RL-ready)
 import json
-import matplotlib.pyplot as plt
-import numpy as np
-from collections import defaultdict
 import argparse
 import os
 import sys
+from collections import defaultdict
 from datetime import datetime
-import math 
-
-INTERSECTIONS = {
-    0: ["road_0", "road_1"],
-    1: ["road_2", "road_3"],
-    2: ["road_4", "road_5"]
-}
-
-
-# -------------------------
-# Car-Following Models
-# -------------------------
-def IDM_acceleration(vehicle, gap, leader_speed, min_gap=2.0, desired_headway=1.5):
-    """
-    Intelligent Driver Model (IDM)
-    Returns acceleration based on current conditions
-    """
-    v = vehicle["speed"]
-    v0 = vehicle["max_speed"]
-    s0 = min_gap
-    T = desired_headway
-    a = vehicle["acceleration"]
-    b = abs(vehicle["deceleration"])
-    
-    # Desired minimum gap
-    delta_v = v - leader_speed
-    s_star = s0 + max(0, v * T + (v * delta_v) / (2 * np.sqrt(a * b)))
-    
-    # IDM acceleration formula
-    if gap > 0:
-        acceleration = a * (1 - (v / v0)**4 - (s_star / gap)**2)
-    else:
-        acceleration = -b  # Emergency braking
-    
-    return max(min(acceleration, a), -b)
-
 import numpy as np
+import matplotlib.pyplot as plt
 
-def Gipps_acceleration(vehicle, gap, leader_speed, leader_deceleration=3.0, reaction_time=1.0):
+
+# =========================================================================
+# Road-name parsing (handles both 'road_5' and 'road_3_4_1' formats)
+# =========================================================================
+def parse_road(road_name):
     """
-    Gipps' Car-Following Model
-    More conservative than IDM
-    Robust version with safe defaults
+    Returns:
+        ('grid', x, y, direction)  for 'road_X_Y_D'  (D in {0,1,2,3})
+        ('simple', n)              for 'road_N'
+        None                       otherwise
+    Directions: 0=E, 1=N, 2=W, 3=S
     """
-    # --- Safe vehicle parameters ---
-    v = vehicle.get("speed", 0.0)
-    v0 = vehicle.get("max_speed", 30.0)  # default max speed if missing
-    a = vehicle.get("acceleration", 2.0)  # default acceleration
-    b = abs(vehicle.get("deceleration", 4.5))  # safe deceleration
+    if not road_name or '_' not in road_name:
+        return None
+    parts = road_name.split('_')
+    if parts[0] != 'road':
+        return None
+    try:
+        if len(parts) == 2:
+            return ('simple', int(parts[1]))
+        if len(parts) == 4:
+            return ('grid', int(parts[1]), int(parts[2]), int(parts[3]))
+    except ValueError:
+        return None
+    return None
 
-    # --- Safe leader parameters ---
-    if leader_speed is None:
-        leader_speed = 0.0
-    if leader_deceleration is None or leader_deceleration <= 0:
-        leader_deceleration = 3.0
-    if gap is None or gap < 0:
-        gap = 999.0  # very large gap if no leader
 
-    # --- Term1: free-road acceleration ---
-    term1 = 2.5 * a * reaction_time * (1 - v / v0) * np.sqrt(0.025 + v / v0)
+def road_direction(road_name):
+    """Return direction in {0,1,2,3} or None."""
+    p = parse_road(road_name)
+    if not p:
+        return None
+    if p[0] == 'grid':
+        return p[3]
+    # simple: even -> EW (0), odd -> NS (1)
+    return 0 if p[1] % 2 == 0 else 1
 
-    # --- Term2: safe distance braking ---
-    sqrt_arg = b**2 * reaction_time**2 + b * (2 * gap - v * reaction_time - leader_speed**2 / leader_deceleration)
-    if sqrt_arg < 0:
-        sqrt_arg = 0.0  # prevent invalid sqrt
-    term2 = b * reaction_time + np.sqrt(sqrt_arg)
 
-    # --- Return acceleration, cannot exceed term2 - current speed ---
-    acceleration = min(term1, term2 - v)
+def road_destination_key(road_name):
+    """Return intersection key that this road *ends* at, or None."""
+    p = parse_road(road_name)
+    if not p:
+        return None
+    if p[0] == 'grid':
+        _, x, y, d = p
+        dx = {0: 1, 1: 0, 2: -1, 3: 0}[d]
+        dy = {0: 0, 1: 1, 2: 0, 3: -1}[d]
+        return f"int_{x + dx}_{y + dy}"
+    # simple: group pairs
+    return f"int_{p[1] // 2}"
 
-    return acceleration
 
+def road_origin_key(road_name):
+    p = parse_road(road_name)
+    if not p:
+        return None
+    if p[0] == 'grid':
+        return f"int_{p[1]}_{p[2]}"
+    return f"int_{p[1] // 2}"
+
+
+# =========================================================================
+# Car-Following Models
+# =========================================================================
+def IDM_acceleration(vehicle, gap, leader_speed):
+    v = vehicle["speed"]
+    v0 = max(vehicle["max_speed"], 0.1)
+    s0 = vehicle.get("minGap", 2.0)
+    T = vehicle.get("headwayTime", 1.5)
+    a = vehicle["acceleration"]
+    b = max(abs(vehicle["deceleration"]), 0.1)
+
+    delta_v = v - leader_speed
+    s_star = s0 + max(0.0, v * T + (v * delta_v) / (2.0 * np.sqrt(a * b)))
+
+    if gap is not None and gap > 0 and np.isfinite(gap):
+        acc = a * (1.0 - (v / v0) ** 4 - (s_star / gap) ** 2)
+    else:
+        acc = a * (1.0 - (v / v0) ** 4)
+    return float(max(min(acc, a), -b))
+
+
+def Gipps_acceleration(vehicle, gap, leader_speed):
+    v = vehicle["speed"]
+    v0 = max(vehicle["max_speed"], 0.1)
+    a = vehicle["acceleration"]
+    b = max(abs(vehicle["deceleration"]), 0.1)
+    rt = 1.0
+    term1 = 2.5 * a * rt * (1 - v / v0) * np.sqrt(0.025 + v / v0)
+
+    if gap is None or not np.isfinite(gap) or gap < 0:
+        return float(term1)
+
+    leader_dec = 3.0
+    disc = (b ** 2 * rt ** 2
+            + b * (2.0 * gap - v * rt - leader_speed ** 2 / leader_dec))
+    term2 = b * rt + np.sqrt(max(disc, 0.0))
+    return float(max(min(term1, term2 - v), -b * 2))
 
 
 def safe_acceleration(vehicle, leader, gap):
-    """Safe car-following model (simplified)"""
     if leader is None:
-        desired_acc = (vehicle["max_speed"] - vehicle["speed"]) / 2.0
-        return min(desired_acc, vehicle["acceleration"])
-    
-    safe_distance = vehicle["speed"] * 1.0 + vehicle["length"] * 1.5
-    if gap < safe_distance:
-        required_decel = (vehicle["speed"]**2 - leader["speed"]**2) / (2 * max(gap, 0.1))
-        return -min(abs(required_decel), vehicle["deceleration"])
-    else:
-        return vehicle["acceleration"]
+        return float(min((vehicle["max_speed"] - vehicle["speed"]) / 2.0,
+                         vehicle["acceleration"]))
+    safe_dist = vehicle["speed"] + vehicle["length"] * 1.5
+    if gap < safe_dist:
+        req = (vehicle["speed"] ** 2 - leader["speed"] ** 2) / (2.0 * max(gap, 0.1))
+        return float(-min(abs(req), vehicle["deceleration"]))
+    return float(vehicle["acceleration"])
 
-# -------------------------
-# Traffic Signal Class
-# -------------------------
+
+# =========================================================================
+# Traffic Signal (RL-capable + fixed-cycle fallback)
+# =========================================================================
 class TrafficSignal:
-    def __init__(self, cycle_time=60, green_time=30, offset=0):
-        self.cycle_time = cycle_time
-        self.green_time = green_time
-        self.offset = offset
+    """
+    Phases:
+        0 = EW green  (directions 0 & 2)
+        1 = NS green  (directions 1 & 3)
 
-        self.current_time = 0.0
-        self.phase_history = []
+    mode:
+        'RL'    – phase is set by apply_action()
+        'FIXED' – time-based phase, offset-based green wave
+    """
+    def __init__(self, min_green=5.0, mode="RL",
+                 cycle_time=60.0, green_time=30.0, offset=0.0):
+        self.min_green = float(min_green)
+        self.mode = mode
+        self.cycle_time = float(cycle_time)
+        self.green_time = float(green_time)
+        self.offset = float(offset % cycle_time) if cycle_time > 0 else 0.0
 
-        # ===============================
-        # RL-CONTROLLED STATE (NEW)
-        # ===============================
-        self.current_phase = 0      # 0 = even roads green, 1 = odd roads green
+        self.current_phase = 0
         self.last_switch_time = 0.0
-        self.min_green = 5.0        # seconds (safety constraint)
+        self.current_time = 0.0
+        self.switch_count = 0
 
-    def get_phase(self, road_id):
-        """
-        Get signal phase for given road
-        RL-controlled (overrides fixed cycle)
-        """
-        if road_id % 2 == 0:
-            return "green" if self.current_phase == 0 else "red"
-        else:
-            return "green" if self.current_phase == 1 else "red"
+    def get_phase(self, direction):
+        """direction in {0,1,2,3}. Returns 'green' or 'red'."""
+        if direction is None:
+            return "green"
+        is_ew = direction in (0, 2)
 
-    def is_green(self, road_id):
-        return self.get_phase(road_id) == "green"
+        if self.mode == "RL":
+            phase_is_ew = (self.current_phase == 0)
+        else:  # FIXED
+            t = (self.current_time + self.offset) % self.cycle_time
+            phase_is_ew = (t < self.green_time)
+
+        return "green" if (phase_is_ew == is_ew) else "red"
 
     def update(self, dt):
-        """Update signal timing"""
         self.current_time += dt
-        self.phase_history.append(self.current_phase)
 
-    # ===============================
-    # 🔥 RL ACTION INTERFACE (REQUIRED)
-    # ===============================
     def apply_action(self, action, sim_time):
-        """
-        RL action:
-        action = 0 → even roads green
-        action = 1 → odd roads green
-        """
-        # Enforce minimum green time
+        """RL interface. Returns True if phase changed."""
+        if self.mode != "RL":
+            return False
+        action = int(action)
+        if action not in (0, 1):
+            return False
         if sim_time - self.last_switch_time < self.min_green:
-            return
-
+            return False
         if action != self.current_phase:
             self.current_phase = action
             self.last_switch_time = sim_time
+            self.switch_count += 1
+            return True
+        return False
 
-    def get_schedule(self):
-        """Get signal schedule information"""
+    def get_summary(self):
         return {
             "current_phase": self.current_phase,
-            "last_switch_time": self.last_switch_time,
-            "min_green": self.min_green
+            "last_switch_time": float(self.last_switch_time),
+            "mode": self.mode,
+            "min_green": self.min_green,
+            "switch_count": self.switch_count,
         }
 
 
-
-class RLTrafficSignal(TrafficSignal):
-    """
-    RL-controlled traffic signal
-    Actions:
-        0 -> Even roads green
-        1 -> Odd roads green
-    """
-
-    def __init__(self, cycle_time=60, min_green=10):
-        super().__init__(cycle_time=cycle_time, green_time=cycle_time//2)
-        self.min_green = min_green
-        self.last_switch_time = 0
-        self.current_action = 0
-
-    def apply_action(self, action, current_time):
-        if action != self.current_action:
-            if current_time - self.last_switch_time >= self.min_green:
-                self.current_action = action
-                self.last_switch_time = current_time
-
-    def get_phase(self, road_id):
-        if self.current_action == 0:
-            return "green" if road_id % 2 == 0 else "red"
-        else:
-            return "green" if road_id % 2 == 1 else "red"
-
-
-# -------------------------
-# Road Network Class
-# -------------------------
+# =========================================================================
+# Road Network container
+# =========================================================================
 class RoadNetwork:
-    def __init__(self, road_length=100):
-        self.road_length = road_length
-        self.roads = defaultdict(list)  # road_id -> list of vehicles
-        
-    def add_vehicle(self, road_id, vehicle):
-        """Add vehicle to road"""
-        self.roads[road_id].append(vehicle)
-        
-    def remove_vehicle(self, road_id, vehicle_id):
-        """Remove vehicle from road"""
-        self.roads[road_id] = [v for v in self.roads[road_id] if v["id"] != vehicle_id]
-        
-    def get_vehicles_on_road(self, road_id):
-        """Get all vehicles on specific road"""
-        return sorted(self.roads[road_id], key=lambda x: x["position"])
-    
-    def get_road_density(self, road_id):
-        """Calculate density on a road (vehicles per meter)"""
-        vehicles = self.roads[road_id]
-        return len(vehicles) / self.road_length if vehicles else 0
-    
-    def get_total_vehicles(self):
-        """Get total number of vehicles in network"""
-        return sum(len(vehicles) for vehicles in self.roads.values())
+    def __init__(self, road_length=100.0):
+        self.road_length = float(road_length)
+        self.roads = defaultdict(list)
 
-# -------------------------
-# Statistics Collection
-# -------------------------
+    def add_vehicle(self, road_id, vehicle):
+        self.roads[road_id].append(vehicle)
+
+    def remove_vehicle(self, road_id, vehicle_id):
+        if road_id in self.roads:
+            self.roads[road_id] = [v for v in self.roads[road_id]
+                                   if v["id"] != vehicle_id]
+
+    def get_vehicles_on_road(self, road_id):
+        return sorted(self.roads.get(road_id, []), key=lambda v: v["position"])
+
+    def get_total_vehicles(self):
+        return sum(len(vs) for vs in self.roads.values())
+
+    def get_road_density(self, road_id):
+        return len(self.roads.get(road_id, [])) / max(self.road_length, 1e-6)
+
+
+# =========================================================================
+# Statistics
+# =========================================================================
 class TRAFI_Stats:
     def __init__(self):
         self.travel_times = []
@@ -225,931 +225,732 @@ class TRAFI_Stats:
         self.waiting_times = []
         self.fuel_consumption = []
         self.emissions = []
-        self.road_occupancy = defaultdict(list)
-        self.time_series_data = {
-            "speed": [],
-            "density": [],
-            "flow": [],
-            "queue_length": [],
-            "total_vehicles": []
+        self.time_series = {
+            "speed": [], "density": [], "flow": [],
+            "queue_length": [], "total_vehicles": [],
         }
         self.start_time = datetime.now()
-        
-    def calculate_fuel_consumption(self, vehicle, time_step):
-        """Estimate fuel consumption based on speed and acceleration"""
-        # Simplified fuel model (liters per second)
-        base_rate = 0.0000556  # 0.2 liters per hour at idle
-        speed_factor = vehicle["speed"] * 0.0000139
-        acc_factor = abs(vehicle.get("last_acceleration", 0)) * 0.0000278
-        
-        fuel = (base_rate + speed_factor + acc_factor) * time_step
+
+    def calculate_fuel_consumption(self, vehicle, dt):
+        base = 0.0000556
+        speed_f = vehicle["speed"] * 0.0000139
+        acc_f = abs(vehicle.get("last_acceleration", 0.0)) * 0.0000278
+        fuel = (base + speed_f + acc_f) * dt
         self.fuel_consumption.append(fuel)
         return fuel
-    
-    def calculate_emissions(self, vehicle, time_step):
-        """Estimate CO2 emissions (grams per second)"""
-        # Simplified emission model
-        if vehicle["speed"] == 0:
-            emission_rate = 0.2778  # 1 gram per 3.6 seconds at idle
-        elif vehicle["speed"] < 5:
-            emission_rate = 1.3889  # 5 grams per 3.6 seconds when crawling
-        elif vehicle["speed"] < 15:
-            emission_rate = 0.8333  # 3 grams per 3.6 seconds in urban driving
+
+    def calculate_emissions(self, vehicle, dt):
+        v = vehicle["speed"]
+        if v == 0:
+            rate = 0.2778
+        elif v < 5:
+            rate = 1.3889
+        elif v < 15:
+            rate = 0.8333
         else:
-            emission_rate = 0.5556  # 2 grams per 3.6 seconds on highway
-            
-        emissions = emission_rate * time_step
+            rate = 0.5556
+        emissions = rate * dt
         self.emissions.append(emissions)
         return emissions
-    
-    def record_trip(self, vehicle, start_time, end_time, distance):
-        """Record completed trip statistics"""
-        travel_time = end_time - start_time
-        self.travel_times.append(travel_time)
-        
-        avg_speed = distance / travel_time if travel_time > 0 else 0
-        self.average_speeds.append(avg_speed)
-        
-        # Theoretical minimum time (free flow)
-        min_time = distance / vehicle["max_speed"]
-        delay = max(0, travel_time - min_time)
-        self.delays.append(delay)
-        
-        if "waiting_time" in vehicle:
-            self.waiting_times.append(vehicle["waiting_time"])
-    
-    def record_time_series(self, step, vehicles, road_network):
-        """Record time-series data for fundamental diagram"""
-        if vehicles:
-            avg_speed = np.mean([v["speed"] for v in vehicles]) if vehicles else 0
-            total_vehicles = road_network.get_total_vehicles()
-            
-            # Calculate flow based on completed trips in last time step
-            if step > 0:
-                flow_rate = len([v for v in vehicles if v.get("completed_step", 0) == step]) / 1.0  # vehicles per second
-            else:
-                flow_rate = 0
-            
-            self.time_series_data["speed"].append(avg_speed)
-            self.time_series_data["total_vehicles"].append(total_vehicles)
-            self.time_series_data["flow"].append(flow_rate * 3600)  # Convert to vehicles per hour
-            
-            # Count vehicles waiting at signals
-            queue_length = sum(1 for v in vehicles if v["speed"] == 0 and v.get("waiting_time", 0) > 0)
-            self.time_series_data["queue_length"].append(queue_length)
-            
-            # Calculate density (vehicles per km) - assuming average road length of 0.1km
-            density = total_vehicles / (len(road_network.roads) * 0.1) if road_network.roads else 0
-            self.time_series_data["density"].append(density)
-    
+
+    def record_trip(self, vehicle, start_s, end_s, distance):
+        tt = max(end_s - start_s, 1e-3)
+        self.travel_times.append(tt)
+        self.average_speeds.append(distance / tt)
+        min_time = distance / max(vehicle["max_speed"], 0.1)
+        self.delays.append(max(0.0, tt - min_time))
+        self.waiting_times.append(vehicle.get("waiting_time", 0.0))
+
+    def record_time_series(self, step, vehicles, road_network, completed_now):
+        running = [v for v in vehicles if v["state"] == "running"]
+        if not running:
+            self.time_series["speed"].append(0.0)
+            self.time_series["total_vehicles"].append(0)
+            self.time_series["flow"].append(0.0)
+            self.time_series["queue_length"].append(0)
+            self.time_series["density"].append(0.0)
+            return
+
+        avg_speed = float(np.mean([v["speed"] for v in running]))
+        total_v = road_network.get_total_vehicles()
+        active_roads = len([r for r in road_network.roads if road_network.roads[r]])
+
+        # Flow: completed trips in this step, converted to veh/h
+        flow_per_hour = (completed_now / max(road_network.road_length, 1.0)) * 3600.0 * active_roads
+        queue = sum(1 for v in running if v["speed"] < 0.1)
+        density = total_v / max(active_roads * road_network.road_length / 1000.0, 1e-6)
+
+        self.time_series["speed"].append(avg_speed)
+        self.time_series["total_vehicles"].append(total_v)
+        self.time_series["flow"].append(float(flow_per_hour))
+        self.time_series["queue_length"].append(int(queue))
+        self.time_series["density"].append(float(density))
+
     def print_summary(self):
-        """Print comprehensive simulation statistics"""
         print("\n" + "=" * 70)
         print("TRAFI - TRAFFIC FLOW SIMULATION RESULTS")
         print("=" * 70)
-        
-        if self.travel_times:
-            print("\n📊 PERFORMANCE METRICS")
-            print("-" * 40)
-            print(f"  • Average travel time: {np.mean(self.travel_times):.2f} s")
-            print(f"  • Average speed: {np.mean(self.average_speeds):.2f} m/s ({np.mean(self.average_speeds)*3.6:.1f} km/h)")
-            print(f"  • Average delay: {np.mean(self.delays):.2f} s")
-            
-            if self.waiting_times:
-                print(f"  • Average waiting time: {np.mean(self.waiting_times):.2f} s")
-            
-            print(f"\n📈 THROUGHPUT & EFFICIENCY")
-            print("-" * 40)
-            print(f"  • Total trips completed: {len(self.travel_times)}")
-            avg_trip_distance = np.mean([s*3.6 for s in self.average_speeds]) * np.mean(self.travel_times) / 3600
-            print(f"  • Average trip distance: {avg_trip_distance:.2f} km")
-            
-            if self.travel_times:
-                efficiency = (1 - np.mean(self.delays) / np.mean(self.travel_times)) * 100
-                print(f"  • System efficiency: {efficiency:.1f}%")
-            
-            if self.fuel_consumption:
-                print(f"\n🌱 ENVIRONMENTAL IMPACT")
-                print("-" * 40)
-                total_fuel = sum(self.fuel_consumption)
-                total_co2 = sum(self.emissions) / 1000  # Convert to kg
-                print(f"  • Total fuel consumption: {total_fuel:.2f} liters")
-                print(f"  • Total CO2 emissions: {total_co2:.2f} kg")
-                print(f"  • Average fuel per trip: {total_fuel/len(self.travel_times):.3f} liters")
-                print(f"  • Average CO2 per trip: {total_co2/len(self.travel_times):.3f} kg")
-            
-            print(f"\n⏱️  SIMULATION STATISTICS")
-            print("-" * 40)
-            sim_duration = (datetime.now() - self.start_time).total_seconds()
-            print(f"  • Simulation runtime: {sim_duration:.2f} seconds")
-            print(f"  • Data points collected: {sum(len(lst) for lst in self.time_series_data.values())}")
-        else:
+        if not self.travel_times:
             print("⚠️  No trips completed during simulation")
-        
+            print("=" * 70)
+            return
+
+        print("\n📊 PERFORMANCE")
+        print("-" * 40)
+        print(f"  Avg travel time : {np.mean(self.travel_times):.2f} s")
+        print(f"  Avg speed       : {np.mean(self.average_speeds):.2f} m/s "
+              f"({np.mean(self.average_speeds) * 3.6:.1f} km/h)")
+        print(f"  Avg delay       : {np.mean(self.delays):.2f} s")
+        if self.waiting_times:
+            print(f"  Avg waiting     : {np.mean(self.waiting_times):.2f} s")
+        print(f"\n📈 THROUGHPUT")
+        print("-" * 40)
+        print(f"  Trips completed : {len(self.travel_times)}")
+        eff = (1 - np.mean(self.delays) / max(np.mean(self.travel_times), 1e-3)) * 100
+        print(f"  Efficiency      : {eff:.1f}%")
+        if self.fuel_consumption:
+            print(f"\n🌱 ENVIRONMENT")
+            print("-" * 40)
+            print(f"  Total fuel      : {sum(self.fuel_consumption):.3f} L")
+            print(f"  Total CO2       : {sum(self.emissions) / 1000:.3f} kg")
         print("=" * 70)
 
-# -------------------------
-# Main Simulation Class
-# -------------------------
-INTERSECTIONS = {
-    "int_1": ["road_1", "road_2"],
-    "int_2": ["road_3", "road_4"]
-}
 
+# =========================================================================
+# Main Simulator
+# =========================================================================
 class TRAFI_Simulator:
-
-    def __init__(self, flow_file=None, dt=1.0, total_steps=300, road_length=100, 
-                 car_following_model="IDM", enable_signals=True):
-        self.dt = dt
-        self.total_steps = total_steps
-        self.road_length = road_length
-        self.car_following_model = car_following_model
+    def __init__(self, flow_file=None, dt=1.0, total_steps=300,
+                 road_length=100.0, car_following_model="IDM",
+                 enable_signals=True, signal_mode="RL", min_green=5.0):
+        self.dt = float(dt)
+        self.total_steps = int(total_steps)
+        self.road_length = float(road_length)
+        self.car_following_model = car_following_model.upper()
         self.enable_signals = enable_signals
-        
+        self.signal_mode = signal_mode
+        self.min_green = float(min_green)
+
         self.vehicles = []
         self.finished_vehicles = []
         self.stats = TRAFI_Stats()
         self.road_network = RoadNetwork(road_length)
-        
-        # -----------------------------
-        # MULTI-INTERSECTION SIGNALS
-        # -----------------------------
+
+        # Load flows (or sample)
+        if flow_file and os.path.isfile(flow_file):
+            self.flows = self._load_flow_data(flow_file)
+        else:
+            print(f"⚠️  Flow file '{flow_file}' not found, generating sample data")
+            self.flows = self._sample_flows()
+
+        # Auto-derive intersection topology from flow routes
+        self.intersections = self._build_intersections()
+        print(f"🔗 Auto-detected {len(self.intersections)} intersections "
+              f"from {len(self.flows)} flow entries")
+
+        # Build signals
         self.traffic_signals = {}
         if enable_signals:
-            for iid in INTERSECTIONS:
-                self.traffic_signals[iid] = TrafficSignal()
-        
-        # Load traffic flow
-        if flow_file:
-            self.load_flow_data(flow_file)
-        else:
-            print("⚠️  No flow file provided, using sample data")
-            self.create_sample_data()
-        
+            self._build_signals()
+
         # Initialize vehicles
-        self.initialize_vehicles()
-        
+        self._initialize_vehicles()
+
         print(f"\n🚗 TRAFI Simulator Initialized")
-        print(f"   • Vehicles: {len(self.vehicles)}")
-        print(f"   • Time step: {dt}s, Total steps: {total_steps}")
-        print(f"   • Road length: {road_length}m")
-        print(f"   • Car-following model: {car_following_model}")
-        print(f"   • Traffic signals: {'Enabled' if enable_signals else 'Disabled'}")
+        print(f"   • Vehicles          : {len(self.vehicles)}")
+        print(f"   • Time step         : {dt}s × {total_steps} steps = {dt * total_steps:.0f}s")
+        print(f"   • Road length       : {road_length} m")
+        print(f"   • Car-following     : {self.car_following_model}")
+        print(f"   • Signals           : {'ON (' + signal_mode + ')' if enable_signals else 'OFF'}")
 
-    # Helper to find intersection for a road
-    def get_intersection_id(road):
-        """
-        Returns the intersection ID for a given road
-        """
-        # Example implementation
-        for iid, roads in INTERSECTIONS.items():
-            if road in roads:
-                return iid
-        return None  # if road not found
-
-        # -----------------------------
-    
-    # Vehicle update method (MULTI-INTERSECTION READY)
-    # -----------------------------
-    def update_vehicle_state(self, vehicle, step):
-        if vehicle["state"] == "waiting":
-            if step >= vehicle["start_time"]:
-                vehicle["state"] = "running"
-                vehicle["speed"] = 0.1
-            else:
-                return
-        
-        if vehicle["state"] != "running":
-            return
-
-        # Get road ID
-        road_id = 0
-        if vehicle["current_road"] and "_" in vehicle["current_road"]:
-            try:
-                road_id = int(vehicle["current_road"].split("_")[-1])
-            except:
-                pass
-
-        # -----------------------------
-        # MULTI-INTERSECTION SIGNAL CHECK
-        # -----------------------------
-        signal_phase = "green"
-        if self.enable_signals:
-            iid = self.get_intersection_id(vehicle["current_road"])
-            if iid and iid in self.traffic_signals:
-                signal = self.traffic_signals[iid]
-                signal_phase = signal.get_phase(road_id)
-
-        # SIGNAL-AWARE DRIVING
-        if signal_phase == "red" and vehicle["position"] > self.road_length - 30:
-            vehicle["waiting_time"] += self.dt
-            gap_to_stop = self.road_length - vehicle["position"]
-            if gap_to_stop > 0:
-                acceleration = IDM_acceleration(vehicle, gap_to_stop, 0)
-                vehicle["speed"] = max(0, vehicle["speed"] + acceleration * self.dt)
-        else:
-            leader, gap = self.find_leading_vehicle(vehicle)
-            acceleration = self.calculate_acceleration(vehicle, leader, gap)
-            vehicle["last_acceleration"] = acceleration
-            vehicle["speed"] = max(0, min(vehicle["speed"] + acceleration * self.dt, vehicle["max_speed"]))
-            if vehicle["speed"] > 0.1:
-                vehicle["waiting_time"] = max(0, vehicle["waiting_time"] - 0.5)
-
-        # Update position
-        delta = vehicle["speed"] * self.dt
-        vehicle["position"] += delta
-        vehicle["total_distance"] += delta
-
-        # Environmental impact
-        self.stats.calculate_fuel_consumption(vehicle, self.dt)
-        self.stats.calculate_emissions(vehicle, self.dt)
-
-        # Record trajectory
-        vehicle["trajectory"].append({
-            "time": step * self.dt,
-            "road": vehicle["current_road"],
-            "position": vehicle["position"],
-            "speed": vehicle["speed"],
-            "acceleration": vehicle.get("last_acceleration", 0)
-        })
-
-        # Road transition
-        if vehicle["position"] >= self.road_length:
-            self.road_network.remove_vehicle(vehicle["current_road"], vehicle["id"])
-            if vehicle["road_idx"] < len(vehicle["route"]) - 1:
-                vehicle["road_idx"] += 1
-                vehicle["current_road"] = vehicle["route"][vehicle["road_idx"]]
-                vehicle["position"] = 0
-                self.road_network.add_vehicle(vehicle["current_road"], vehicle)
-            else:
-                vehicle["state"] = "finished"
-                vehicle["completed_step"] = step
-                self.stats.record_trip(
-                    vehicle,
-                    vehicle["start_time"],
-                    step * self.dt,
-                    len(vehicle["route"]) * self.road_length
-                )
-                self.finished_vehicles.append(vehicle)  
-
-
-    def load_flow_data(self, flow_file):
-        """Load vehicle flow data from JSON file"""
+    # ---- Flow loading ---------------------------------------------------
+    def _load_flow_data(self, path):
         try:
-            with open(flow_file) as f:
-                self.flows = json.load(f)
-            print(f"✅ Loaded flow data from {flow_file}")
-        except FileNotFoundError:
-            print(f"❌ Error: File {flow_file} not found.")
-            print("   Using sample data instead.")
-            self.create_sample_data()
-        except json.JSONDecodeError:
-            print(f"❌ Error: Invalid JSON format in {flow_file}")
-            print("   Using sample data instead.")
-            self.create_sample_data()
-    
-    def create_sample_data(self):
-        """Create sample flow data for testing"""
-        print("📝 Generating sample traffic flow data...")
-        sample_flows = []
-        num_vehicles = 30
-        
-        for i in range(num_vehicles):
-            # Randomize vehicle parameters
-            max_speed = np.random.uniform(13.89, 25)  # 50-90 km/h
-            length = np.random.uniform(4.0, 5.0)
-            acc = np.random.uniform(1.5, 3.0)
-            dec = np.random.uniform(3.0, 6.0)
-            
-            # Create route with 2-4 road segments
-            num_roads = np.random.randint(2, 5)
-            route = [f"road_{j}" for j in range(num_roads)]
-            
-            sample_flows.append({
-                "vehicle": {
-                    "length": length,
-                    "maxSpeed": max_speed,
-                    "usualPosAcc": acc,
-                    "usualNegAcc": -dec
-                },
-                "route": route,
-                "startTime": i * np.random.uniform(2, 6)  # Stagger start times
-            })
-        
-        self.flows = sample_flows
-        print(f"✅ Generated {len(sample_flows)} sample vehicles")
-    
-    def initialize_vehicles(self):
-        """Initialize vehicles from flow data with safe spacing"""
-        road_positions = defaultdict(float)
+            with open(path) as f:
+                data = json.load(f)
+            print(f"✅ Loaded {len(data)} flows from {path}")
+            return data
+        except json.JSONDecodeError as e:
+            print(f"❌ Invalid JSON in {path}: {e}")
+            return self._sample_flows()
 
-        for idx, flow in enumerate(self.flows):
-            vehicle_info = flow["vehicle"]
-            route = flow["route"]
-            start_time = flow.get("startTime", 0)
+    def _sample_flows(self):
+        """Generate a small 5x5 grid sample."""
+        flows = []
+        vid = 0
+        for x in range(5):
+            for y in range(5):
+                for d in (0, 1):
+                    flow = {
+                        "vehicle": {
+                            "length": 4.5,
+                            "maxSpeed": 16.67,
+                            "usualPosAcc": 2.0,
+                            "usualNegAcc": -4.5,
+                        },
+                        "route": [f"road_{x}_{y}_{d}"],
+                        "startTime": 0,
+                        "interval": 4.0,
+                    }
+                    flows.append(flow)
+                    vid += 1
+        return flows
 
-            # Safe staggered start positions
-            base_gap = 8.0  # meters
-            start_pos = road_positions[route[0]] if route else 0.0
-            road_positions[route[0]] += base_gap
+    # ---- Topology -------------------------------------------------------
+    def _build_intersections(self):
+        """int_key -> set of road names whose destination is this intersection."""
+        inter = defaultdict(set)
+        for flow in self.flows:
+            for road in flow.get("route", []):
+                key = road_destination_key(road)
+                if key:
+                    inter[key].add(road)
+        return dict(inter)
+
+    def _build_signals(self):
+        """Create one signal per intersection, with green-wave offsets."""
+        keys = sorted(self.intersections.keys())
+        grid_coords = []
+        for k in keys:
+            parts = k.replace("int_", "").split("_")
+            if len(parts) == 2:
+                try:
+                    grid_coords.append((int(parts[0]), int(parts[1])))
+                except ValueError:
+                    pass
+
+        cycle = 60.0
+        for i, key in enumerate(keys):
+            # Green-wave offset based on (x+y) parity when grid coords available
+            offset = 0.0
+            if len(parts) == 2:
+                parts = key.replace("int_", "").split("_")
+                try:
+                    x, y = int(parts[0]), int(parts[1])
+                    offset = ((x + y) % 2) * (cycle / 2.0)
+                except (ValueError, IndexError):
+                    offset = 0.0
+            self.traffic_signals[key] = TrafficSignal(
+                min_green=self.min_green,
+                mode=self.signal_mode,
+                cycle_time=cycle,
+                green_time=cycle / 2.0,
+                offset=offset,
+            )
+
+    # ---- Vehicle initialization -----------------------------------------
+    def _initialize_vehicles(self):
+        """Create vehicles with proper staggering; respect start_time."""
+        road_occupancy = defaultdict(float)  # road -> next free position
+
+        vid = 0
+        for flow_idx, flow in enumerate(self.flows):
+            tmpl = flow["vehicle"]
+            route = flow.get("route", [])
+            if not route:
+                continue
+
+            start_t = flow.get("startTime", 0)
+            interval = flow.get("interval", 4.0)
+
+            # One vehicle per flow entry (the flow file represents a vehicle template)
+            road = route[0]
+            v_len = tmpl["length"]
+            min_gap = tmpl.get("minGap", 2.5)
+            slot = road_occupancy[road]
+            if slot > self.road_length - v_len:
+                slot = 0.0
+            pos = slot
+            road_occupancy[road] = slot + v_len + min_gap
 
             vehicle = {
-                "id": idx,
-                "route": route,
-                "current_road": route[0] if route else "",
+                "id": vid,
+                "flow_id": flow_idx,
+                "route": list(route),
+                "current_road": road,
                 "road_idx": 0,
-                "position": start_pos,
-                "speed": np.random.uniform(2.0, 5.0),  # initial rolling speed
-                "max_speed": vehicle_info["maxSpeed"],
-                "acceleration": vehicle_info["usualPosAcc"],
-                "deceleration": abs(vehicle_info["usualNegAcc"]),
-                "length": vehicle_info["length"],
-                "start_time": start_time,
-                "state": "running",  # START MOVING IMMEDIATELY
-                "trajectory": [],
+                "position": pos,
+                "speed": 0.0,  # will accelerate via IDM
+                "max_speed": tmpl["maxSpeed"],
+                "acceleration": tmpl["usualPosAcc"],
+                "deceleration": abs(tmpl["usualNegAcc"]),
+                "length": v_len,
+                "minGap": min_gap,
+                "headwayTime": tmpl.get("headwayTime", 1.5),
+                "start_time": float(start_t),
+                "actual_start_time": None,
+                "state": "waiting" if start_t > 0 else "running",
                 "waiting_time": 0.0,
                 "total_distance": 0.0,
                 "last_acceleration": 0.0,
-                "completed_step": None
+                "trajectory": [],
+                "completed_step": None,
             }
-
+            if vehicle["state"] == "running":
+                vehicle["actual_start_time"] = 0.0
+                vehicle["speed"] = 0.1
+                self.road_network.add_vehicle(road, vehicle)
             self.vehicles.append(vehicle)
-            self.road_network.add_vehicle(vehicle["current_road"], vehicle) 
+            vid += 1
 
-    def find_leading_vehicle(self, vehicle):
+    # ---- Leader finding -------------------------------------------------
+    def _find_leader(self, vehicle):
         road_vehicles = self.road_network.get_vehicles_on_road(vehicle["current_road"])
-
         if len(road_vehicles) < 2:
-            return None, float('inf')
-
-        min_gap = float('inf')
+            return None, None
+        min_gap = float("inf")
         leader = None
-
         for v in road_vehicles:
             if v["id"] != vehicle["id"] and v["position"] > vehicle["position"]:
                 gap = v["position"] - vehicle["position"] - v["length"]
                 if gap < min_gap:
                     min_gap = gap
                     leader = v
+        return leader, (min_gap if np.isfinite(min_gap) else None)
 
-        return leader, min_gap  # always a number (inf if no leader)
-    
-    def calculate_acceleration(self, vehicle, leader, gap):
-        """Calculate acceleration based on selected car-following model"""
+    # ---- Acceleration selection ----------------------------------------
+    def _calculate_acceleration(self, vehicle, leader, gap):
         leader_speed = leader["speed"] if leader else vehicle["max_speed"]
-        
-        if self.car_following_model.upper() == "IDM":
-            acceleration = IDM_acceleration(vehicle, gap, leader_speed)
-        elif self.car_following_model.upper() == "GIPPS":
-            acceleration = Gipps_acceleration(vehicle, gap, leader_speed)
-        else:  # Default to safe model
-            acceleration = safe_acceleration(vehicle, leader, gap)
-        
-        vehicle["last_acceleration"] = acceleration
-        return acceleration
-    
-    def update_vehicle_state(self, vehicle, step):
-        """Update state of a single vehicle (MULTI-INTERSECTION READY)"""
+        if self.car_following_model == "IDM":
+            acc = IDM_acceleration(vehicle, gap, leader_speed)
+        elif self.car_following_model == "GIPPS":
+            acc = Gipps_acceleration(vehicle, gap, leader_speed)
+        else:
+            acc = safe_acceleration(vehicle, leader, gap)
+        vehicle["last_acceleration"] = acc
+        return acc
 
-        # -----------------------------
-        # Vehicle start logic
-        # -----------------------------
+    # ---- Per-vehicle update --------------------------------------------
+    def _update_vehicle(self, vehicle, step, sim_time):
+        # Waiting → running transition (compare *sim_time*, not step)
         if vehicle["state"] == "waiting":
-            if step >= vehicle["start_time"]:
+            if sim_time >= vehicle["start_time"]:
                 vehicle["state"] = "running"
+                vehicle["actual_start_time"] = sim_time
                 vehicle["speed"] = 0.1
+                self.road_network.add_vehicle(vehicle["current_road"], vehicle)
             else:
                 return
-
         if vehicle["state"] != "running":
             return
 
-        # -----------------------------
-        # Road ID (for signal phase)
-        # -----------------------------
-        road_id = 0
-        if vehicle["current_road"] and "_" in vehicle["current_road"]:
-            try:
-                road_id = int(vehicle["current_road"].split("_")[-1])
-            except:
-                pass
+        # Direction + destination for signal
+        direction = road_direction(vehicle["current_road"])
+        dest_key = road_destination_key(vehicle["current_road"])
 
-        # -----------------------------
-        # MULTI-INTERSECTION SIGNAL CHECK
-        # -----------------------------
-        signal_phase = "green"
+        signal_state = "green"
+        if self.enable_signals and dest_key in self.traffic_signals:
+            dist_to_end = self.road_length - vehicle["position"]
+            brake = max(abs(vehicle["deceleration"]), 0.1)
+            stopping_dist = vehicle["speed"] ** 2 / (2 * brake) + 10.0
+            if dist_to_end < max(30.0, stopping_dist):
+                signal_state = self.traffic_signals[dest_key].get_phase(direction)
 
-        if self.enable_signals:
-            iid = self.get_intersection_id(vehicle["current_road"])
-            if iid is not None:
-                signal = self.traffic_signals[iid]
-                signal_phase = signal.get_phase(road_id)
-
-        # -----------------------------
-        # SIGNAL AWARE DRIVING
-        # -----------------------------
-        if signal_phase == "red" and vehicle["position"] > self.road_length - 30:
-
+        # Signal-aware driving
+        dist_to_end = self.road_length - vehicle["position"]
+        if signal_state == "red" and dist_to_end < 25.0:
             vehicle["waiting_time"] += self.dt
-            gap_to_stop = self.road_length - vehicle["position"]
-
-            if gap_to_stop > 0:
-                acceleration = IDM_acceleration(vehicle, gap_to_stop, 0)
-                vehicle["speed"] = max(0, vehicle["speed"] + acceleration * self.dt)
-
+            acc = IDM_acceleration(vehicle, max(dist_to_end, 0.1), 0.0)
+            vehicle["last_acceleration"] = acc
+            vehicle["speed"] = max(0.0, vehicle["speed"] + acc * self.dt)
         else:
-            leader, gap = self.find_leading_vehicle(vehicle)
-            acceleration = self.calculate_acceleration(vehicle, leader, gap)
-
-            vehicle["last_acceleration"] = acceleration
-
-            new_speed = vehicle["speed"] + acceleration * self.dt
-            vehicle["speed"] = max(0, min(new_speed, vehicle["max_speed"]))
-
+            leader, gap = self._find_leader(vehicle)
+            acc = self._calculate_acceleration(vehicle, leader, gap)
+            vehicle["speed"] = max(
+                0.0, min(vehicle["speed"] + acc * self.dt, vehicle["max_speed"])
+            )
             if vehicle["speed"] > 0.1:
-                vehicle["waiting_time"] = max(0, vehicle["waiting_time"] - 0.5)
+                vehicle["waiting_time"] = max(0.0, vehicle["waiting_time"] - 0.5)
 
-        # -----------------------------
-        # POSITION UPDATE
-        # -----------------------------
+        # Position update
         delta = vehicle["speed"] * self.dt
         vehicle["position"] += delta
         vehicle["total_distance"] += delta
 
-        # -----------------------------
-        # ENVIRONMENTAL METRICS
-        # -----------------------------
+        # Emissions
         self.stats.calculate_fuel_consumption(vehicle, self.dt)
         self.stats.calculate_emissions(vehicle, self.dt)
 
-        # -----------------------------
-        # TRAJECTORY LOGGING
-        # -----------------------------
+        # Trajectory (now includes road_idx)
         vehicle["trajectory"].append({
-            "time": step * self.dt,
+            "time": float(sim_time),
             "road": vehicle["current_road"],
-            "position": vehicle["position"],
-            "speed": vehicle["speed"],
-            "acceleration": vehicle.get("last_acceleration", 0)
+            "road_idx": vehicle["road_idx"],
+            "position": float(vehicle["position"]),
+            "speed": float(vehicle["speed"]),
+            "acceleration": float(vehicle.get("last_acceleration", 0.0)),
         })
 
-        # -----------------------------
-        # ROAD TRANSITION
-        # -----------------------------
-        if vehicle["position"] >= self.road_length:
-
+        # Road transition (loop to handle overshoot across multiple short roads)
+        transitions = 0
+        while (vehicle["position"] >= self.road_length
+               and vehicle["state"] == "running"
+               and transitions < 8):
+            transitions += 1
             self.road_network.remove_vehicle(vehicle["current_road"], vehicle["id"])
-
             if vehicle["road_idx"] < len(vehicle["route"]) - 1:
+                vehicle["position"] -= self.road_length
                 vehicle["road_idx"] += 1
                 vehicle["current_road"] = vehicle["route"][vehicle["road_idx"]]
-                vehicle["position"] = 0
                 self.road_network.add_vehicle(vehicle["current_road"], vehicle)
-
             else:
                 vehicle["state"] = "finished"
                 vehicle["completed_step"] = step
-
+                start_s = vehicle["actual_start_time"] if vehicle["actual_start_time"] is not None else sim_time
                 self.stats.record_trip(
                     vehicle,
-                    vehicle["start_time"],
-                    step * self.dt,
-                    len(vehicle["route"]) * self.road_length
+                    start_s,
+                    sim_time,
+                    len(vehicle["route"]) * self.road_length,
                 )
-
                 self.finished_vehicles.append(vehicle)
 
-    def run_simulation_step(self, step):
-        """
-        Run a single simulation step:
-        - Update all traffic signals
-        - Update all vehicles
-        - Record statistics
-        """
-        # ----------------------------
-        # Update all traffic signals
-        # ----------------------------
-        if self.enable_signals:
-            for signal in self.traffic_signals.values():
-                signal.update(self.dt)
+    # ---- One full step --------------------------------------------------
+    def run_simulation_step(self, step, actions=None):
+        sim_time = step * self.dt
 
-        # ----------------------------
-        # Update all vehicles
-        # ----------------------------
+        # Signals
+        if self.enable_signals:
+            for sig in self.traffic_signals.values():
+                sig.update(self.dt)
+            # Optional RL actions
+            if actions is not None:
+                for iid, act in actions.items():
+                    if iid in self.traffic_signals:
+                        self.traffic_signals[iid].apply_action(act, sim_time)
+
+        # Vehicles
+        running_before = [v for v in self.vehicles if v["state"] == "running"]
         for vehicle in self.vehicles:
             if vehicle["state"] != "finished":
-                self.update_vehicle_state(vehicle, step)
+                self._update_vehicle(vehicle, step, sim_time)
 
-        # ----------------------------
-        # Collect statistics or debug info if needed
-        # ----------------------------
-        # Example: average speed
-        speeds = [v["speed"] for v in self.vehicles if v["state"] == "running"]
-        avg_speed = sum(speeds)/len(speeds) if speeds else 0
-        # Optional: print every 50 steps
+        # Completed this step
+        completed_now = sum(1 for v in self.finished_vehicles
+                            if v.get("completed_step") == step)
+
+        # Stats
+        self.stats.record_time_series(step, self.vehicles,
+                                      self.road_network, completed_now)
+
+        # Prune finished from the active list (keep in finished_vehicles)
+        if completed_now > 0:
+            self.vehicles = [v for v in self.vehicles if v["state"] != "finished"]
+
+        # Progress
         if step % 50 == 0:
-            print(f"Step {step}: Running vehicles: {len(speeds)}, Avg speed: {avg_speed:.2f} m/s")
+            running = [v for v in self.vehicles if v["state"] == "running"]
+            avg = float(np.mean([v["speed"] for v in running])) if running else 0.0
+            print(f"  step {step:4d} | t={sim_time:6.1f}s | "
+                  f"active={len(running):4d} | avgV={avg:5.2f} m/s | "
+                  f"done={len(self.finished_vehicles)}")
 
-    def run(self):
-        """Run the complete simulation"""
-        print("\n" + "="*70)
+    def run(self, actions_fn=None):
+        """Run full simulation. `actions_fn(step) -> dict[iid, 0/1]` optional."""
+        print("\n" + "=" * 70)
         print("🚦 TRAFI SIMULATION STARTING")
-        print("="*70 + "\n")
-        
+        print("=" * 70)
         for step in range(self.total_steps):
-            self.run_simulation_step(step)
-        
-        print("\n" + "="*70)
-        print("✅ SIMULATION COMPLETED SUCCESSFULLY")
-        print("="*70)
-        
+            actions = actions_fn(step) if actions_fn else None
+            self.run_simulation_step(step, actions)
+        print("\n" + "=" * 70)
+        print("✅ SIMULATION COMPLETE")
+        print("=" * 70)
         return self.stats
-    
+
+    # =====================================================================
+    # RL interface (per-intersection state / action / reward)
+    # =====================================================================
+    def get_intersection_state(self, iid):
+        """
+        Returns feature vector for one intersection:
+            [queue_per_approach (normalized), avg_speed, total_vehicles, phase]
+        padded to 4 approach slots.
+        """
+        if iid not in self.intersections:
+            return np.zeros(7, dtype=np.float32)
+
+        approaches = list(self.intersections[iid])
+        queues = []
+        speeds = []
+        counts = []
+        for road in approaches:
+            vs = self.road_network.get_vehicles_on_road(road)
+            q = sum(1 for v in vs if v["speed"] < 0.5)
+            queues.append(q)
+            speeds.append(float(np.mean([v["speed"] for v in vs])) if vs else 0.0)
+            counts.append(len(vs))
+
+        # Pad to 4 approaches
+        while len(queues) < 4:
+            queues.append(0); speeds.append(0.0); counts.append(0)
+
+        # Current phase one-hot
+        phase = self.traffic_signals[iid].current_phase if iid in self.traffic_signals else 0
+        phase_vec = [1.0 if phase == 0 else 0.0, 1.0 if phase == 1 else 0.0]
+
+        return np.array(
+            queues[:4] + [float(np.mean(speeds[:4])), float(np.sum(counts[:4]))] + phase_vec,
+            dtype=np.float32,
+        )
+
+    def get_intersection_reward(self, iid):
+        """Reward: throughput bonus − queue/wait penalty."""
+        if iid not in self.intersections:
+            return 0.0
+        approaches = list(self.intersections[iid])
+        total_q = 0
+        total_wait = 0.0
+        total_veh = 0
+        for road in approaches:
+            vs = self.road_network.get_vehicles_on_road(road)
+            for v in vs:
+                total_veh += 1
+                if v["speed"] < 0.5:
+                    total_q += 1
+                    total_wait += v["waiting_time"]
+        return float(0.5 * total_veh - 1.0 * total_q - 0.1 * total_wait)
+
+    def get_all_rl_states(self):
+        return {iid: self.get_intersection_state(iid) for iid in self.intersections}
+
+    def get_all_rl_rewards(self):
+        return {iid: self.get_intersection_reward(iid) for iid in self.intersections}
+
+    # ---- Legacy helpers (kept for backwards compatibility) -------------
+    def get_intersection_id(self, road_name):
+        return road_destination_key(road_name)
+
+    def get_rl_state(self):
+        """Global state vector (backwards-compat)."""
+        ts = self.stats.time_series
+        speed = ts["speed"][-1] if ts["speed"] else 0.0
+        queue = ts["queue_length"][-1] if ts["queue_length"] else 0
+        density = ts["density"][-1] if ts["density"] else 0.0
+        return np.array([speed, queue, density], dtype=np.float32)
+
+    def get_rl_reward(self):
+        ts = self.stats.time_series
+        speed = ts["speed"][-1] if ts["speed"] else 0.0
+        queue = ts["queue_length"][-1] if ts["queue_length"] else 0
+        delays = self.stats.delays[-5:] if self.stats.delays else [0.0]
+        delay = float(np.mean(delays))
+        stopped = sum(1 for v in self.vehicles if v["speed"] < 0.1)
+        return float(0.6 * speed - 1.2 * queue - 0.4 * delay - 0.2 * stopped)
+
+    # =====================================================================
+    # Visualization
+    # =====================================================================
     def visualize_results(self, save_figure=False):
-        """Create comprehensive visualization dashboard"""
         plt.style.use('seaborn-v0_8-darkgrid')
-        fig = plt.figure(figsize=(18, 12))
-        fig.suptitle('TRAFI - Traffic Flow Analysis Dashboard', fontsize=16, fontweight='bold')
-        
-        # 1. Space-Time Diagram
-        ax1 = plt.subplot(3, 3, 1)
-        colors = plt.cm.tab20(np.linspace(0, 1, min(30, len(self.finished_vehicles))))
-        for idx, vehicle in enumerate(self.finished_vehicles[:30]):
-            if vehicle["trajectory"]:
-                times = [t["time"] for t in vehicle["trajectory"]]
-                positions = [t["position"] + t.get("road_idx", 0) * self.road_length 
-                            for t in vehicle["trajectory"]]
-                ax1.plot(times, positions, color=colors[idx], alpha=0.7, linewidth=1)
-        ax1.set_xlabel("Time (s)", fontsize=10)
-        ax1.set_ylabel("Distance (m)", fontsize=10)
-        ax1.set_title("Space-Time Diagram", fontsize=12, fontweight='bold')
-        ax1.grid(True, alpha=0.3)
-        
-        # 2. Fundamental Diagram
-        ax2 = plt.subplot(3, 3, 2)
-        if self.stats.time_series_data["density"] and self.stats.time_series_data["flow"]:
-            scatter = ax2.scatter(self.stats.time_series_data["density"], 
-                       self.stats.time_series_data["flow"], 
-                       c=self.stats.time_series_data["speed"], 
-                       cmap='viridis', alpha=0.6, s=20)
-            ax2.set_xlabel("Density (veh/km)", fontsize=10)
-            ax2.set_ylabel("Flow (veh/h)", fontsize=10)
-            ax2.set_title("Fundamental Diagram", fontsize=12, fontweight='bold')
-            plt.colorbar(scatter, ax=ax2, label='Speed (m/s)')
-        
-        # 3. Speed Distribution
-        ax3 = plt.subplot(3, 3, 3)
-        all_speeds = []
-        for vehicle in self.finished_vehicles:
-            for point in vehicle["trajectory"]:
-                all_speeds.append(point["speed"])
-        
-        if all_speeds:
-            ax3.hist(all_speeds, bins=30, alpha=0.7, color='skyblue', 
-                    edgecolor='black', density=True)
-            ax3.axvline(np.mean(all_speeds), color='red', linestyle='--', 
-                       linewidth=2, label=f'Mean: {np.mean(all_speeds):.2f} m/s')
-            ax3.set_xlabel("Speed (m/s)", fontsize=10)
-            ax3.set_ylabel("Density", fontsize=10)
-            ax3.set_title("Speed Distribution", fontsize=12, fontweight='bold')
-            ax3.legend(fontsize=9)
-        
-        # 4. Travel Time Distribution
-        ax4 = plt.subplot(3, 3, 4)
+        fig, axes = plt.subplots(2, 3, figsize=(18, 10))
+        fig.suptitle('TRAFI - Traffic Flow Analysis', fontsize=15, fontweight='bold')
+
+        ts = self.stats.time_series
+
+        # 1. Speed over time
+        ax = axes[0, 0]
+        if ts["speed"]:
+            ax.plot(ts["speed"], color='green', lw=2)
+            ax.axhline(np.mean(ts["speed"]), color='red', ls='--',
+                       label=f'Avg: {np.mean(ts["speed"]):.2f} m/s')
+            ax.legend()
+        ax.set_xlabel("Step"); ax.set_ylabel("Speed (m/s)")
+        ax.set_title("System Speed"); ax.grid(alpha=0.3)
+
+        # 2. Queue over time
+        ax = axes[0, 1]
+        if ts["queue_length"]:
+            ax.plot(ts["queue_length"], color='darkorange', lw=2)
+            ax.fill_between(range(len(ts["queue_length"])),
+                            ts["queue_length"], alpha=0.3, color='orange')
+        ax.set_xlabel("Step"); ax.set_ylabel("Queued vehicles")
+        ax.set_title("Queue Length"); ax.grid(alpha=0.3)
+
+        # 3. Flow vs Density
+        ax = axes[0, 2]
+        if ts["density"] and ts["flow"]:
+            sc = ax.scatter(ts["density"], ts["flow"], c=ts["speed"],
+                            cmap='viridis', alpha=0.7, s=18)
+            plt.colorbar(sc, ax=ax, label="Speed")
+        ax.set_xlabel("Density (veh/km)"); ax.set_ylabel("Flow (veh/h)")
+        ax.set_title("Fundamental Diagram"); ax.grid(alpha=0.3)
+
+        # 4. Travel time distribution
+        ax = axes[1, 0]
         if self.stats.travel_times:
-            ax4.hist(self.stats.travel_times, bins=20, alpha=0.7, 
+            ax.hist(self.stats.travel_times, bins=20,
                     color='lightgreen', edgecolor='black')
-            ax4.axvline(np.mean(self.stats.travel_times), color='red', 
-                       linestyle='--', linewidth=2, 
-                       label=f'Mean: {np.mean(self.stats.travel_times):.1f} s')
-            ax4.set_xlabel("Travel Time (s)", fontsize=10)
-            ax4.set_ylabel("Frequency", fontsize=10)
-            ax4.set_title("Travel Time Distribution", fontsize=12, fontweight='bold')
-            ax4.legend(fontsize=9)
-        
-        # 5. Queue Length Over Time
-        ax5 = plt.subplot(3, 3, 5)
-        if self.stats.time_series_data["queue_length"]:
-            ax5.plot(self.stats.time_series_data["queue_length"], 
-                    color='darkorange', linewidth=2)
-            ax5.fill_between(range(len(self.stats.time_series_data["queue_length"])),
-                            self.stats.time_series_data["queue_length"], 
-                            alpha=0.3, color='orange')
-            ax5.set_xlabel("Time Step", fontsize=10)
-            ax5.set_ylabel("Queue Length (veh)", fontsize=10)
-            ax5.set_title("Queue Length Over Time", fontsize=12, fontweight='bold')
-            ax5.grid(True, alpha=0.3)
-        
-        # 6. Delay Distribution
-        ax6 = plt.subplot(3, 3, 6)
-        if self.stats.delays:
-            bp = ax6.boxplot(self.stats.delays, patch_artist=True,
-                           boxprops=dict(facecolor='lightblue'))
-            ax6.set_ylabel("Delay (s)", fontsize=10)
-            ax6.set_title("Delay Distribution", fontsize=12, fontweight='bold')
-            ax6.grid(True, alpha=0.3, axis='y')
-            
-            # Add statistics text
-            stats_text = (f'Min: {np.min(self.stats.delays):.1f}s\n'
-                         f'Q1: {np.percentile(self.stats.delays, 25):.1f}s\n'
-                         f'Median: {np.median(self.stats.delays):.1f}s\n'
-                         f'Q3: {np.percentile(self.stats.delays, 75):.1f}s\n'
-                         f'Max: {np.max(self.stats.delays):.1f}s')
-            ax6.text(0.02, 0.98, stats_text, transform=ax6.transAxes,
-                    verticalalignment='top', fontsize=9,
-                    bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.8))
-        
-        # 7. Speed Over Time
-        ax7 = plt.subplot(3, 3, 7)
-        if self.stats.time_series_data["speed"]:
-            ax7.plot(self.stats.time_series_data["speed"], 
-                    color='green', linewidth=2, alpha=0.8)
-            ax7.axhline(np.mean(self.stats.time_series_data["speed"]), 
-                       color='red', linestyle='--', 
-                       label=f'Avg: {np.mean(self.stats.time_series_data["speed"]):.2f} m/s')
-            ax7.set_xlabel("Time Step", fontsize=10)
-            ax7.set_ylabel("Average Speed (m/s)", fontsize=10)
-            ax7.set_title("System Speed Over Time", fontsize=12, fontweight='bold')
-            ax7.legend(fontsize=9)
-            ax7.grid(True, alpha=0.3)
-        
-        # 8. Flow Over Time
-        ax8 = plt.subplot(3, 3, 8)
-        if self.stats.time_series_data["flow"]:
-            ax8.plot(self.stats.time_series_data["flow"], 
-                    color='purple', linewidth=2, alpha=0.8)
-            if len(self.stats.time_series_data["flow"]) > 0:
-                avg_flow = np.mean(self.stats.time_series_data["flow"])
-                ax8.axhline(avg_flow, color='red', linestyle='--', 
-                           label=f'Avg: {avg_flow:.0f} veh/h')
-            ax8.set_xlabel("Time Step", fontsize=10)
-            ax8.set_ylabel("Flow (veh/h)", fontsize=10)
-            ax8.set_title("Traffic Flow Over Time", fontsize=12, fontweight='bold')
-            ax8.legend(fontsize=9)
-            ax8.grid(True, alpha=0.3)
-        
-        # 9. Summary Statistics
-        ax9 = plt.subplot(3, 3, 9)
-        ax9.axis('off')
-        
-        if self.finished_vehicles:
-            summary_text = []
-            summary_text.append("SIMULATION SUMMARY")
-            summary_text.append("=" * 30)
-            summary_text.append(f"Total Vehicles: {len(self.finished_vehicles)}")
-            summary_text.append(f"Simulation Time: {self.total_steps * self.dt:.0f}s")
-            summary_text.append("")
-            summary_text.append("--- PERFORMANCE ---")
-            if self.stats.travel_times:
-                summary_text.append(f"Avg Travel Time: {np.mean(self.stats.travel_times):.1f}s")
-                summary_text.append(f"Avg Speed: {np.mean(self.stats.average_speeds)*3.6:.1f} km/h")
-                summary_text.append(f"Avg Delay: {np.mean(self.stats.delays):.1f}s")
-            
-            if self.stats.waiting_times:
-                summary_text.append(f"Avg Wait Time: {np.mean(self.stats.waiting_times):.1f}s")
-            
-            if self.stats.fuel_consumption:
-                summary_text.append("")
-                summary_text.append("--- ENVIRONMENT ---")
-                summary_text.append(f"Total Fuel: {sum(self.stats.fuel_consumption):.1f} L")
-                summary_text.append(f"Total CO2: {sum(self.stats.emissions)/1000:.1f} kg")
-            
-            ax9.text(0.05, 0.95, "\n".join(summary_text), transform=ax9.transAxes,
-                    verticalalignment='top', fontsize=9, family='monospace',
-                    bbox=dict(boxstyle='round', facecolor='lightgray', alpha=0.8))
-        
+            ax.axvline(np.mean(self.stats.travel_times), color='red', ls='--')
+        ax.set_xlabel("Travel Time (s)"); ax.set_ylabel("Frequency")
+        ax.set_title("Travel Time"); ax.grid(alpha=0.3)
+
+        # 5. Grid snapshot at final step (or peak queue)
+        ax = axes[1, 1]
+        running = [v for v in self.vehicles if v["state"] == "running"]
+        if running and parse_road(running[0]["current_road"]) and \
+                parse_road(running[0]["current_road"])[0] == 'grid':
+            xs, ys, cols = [], [], []
+            for v in running:
+                p = parse_road(v["current_road"])
+                if not p:
+                    continue
+                _, x, y, d = p
+                frac = v["position"] / self.road_length
+                dx = {0: 1, 1: 0, 2: -1, 3: 0}[d]
+                dy = {0: 0, 1: 1, 2: 0, 3: -1}[d]
+                xs.append(x + dx * frac)
+                ys.append(y + dy * frac)
+                cols.append(v["speed"])
+            if xs:
+                sc = ax.scatter(xs, ys, c=cols, cmap='viridis', s=18, alpha=0.8)
+                plt.colorbar(sc, ax=ax, label="Speed (m/s)")
+            ax.set_aspect("equal")
+            ax.set_xlabel("Grid X"); ax.set_ylabel("Grid Y")
+            ax.set_title("Grid Snapshot (final)")
+            ax.grid(alpha=0.2)
+        else:
+            ax.axis("off")
+            ax.text(0.5, 0.5, "Simple road format\n(no grid to plot)",
+                    ha="center", va="center", transform=ax.transAxes)
+
+        # 6. Summary text
+        ax = axes[1, 2]
+        ax.axis("off")
+        lines = ["SIMULATION SUMMARY", "=" * 30,
+                 f"Vehicles initiated: {len(self.vehicles) + len(self.finished_vehicles)}",
+                 f"Vehicles completed: {len(self.finished_vehicles)}",
+                 f"Signals: {len(self.traffic_signals)}"]
+        if self.stats.travel_times:
+            lines += ["",
+                      f"Avg travel: {np.mean(self.stats.travel_times):.1f}s",
+                      f"Avg delay: {np.mean(self.stats.delays):.1f}s"]
+        if self.stats.fuel_consumption:
+            lines += ["",
+                      f"Fuel: {sum(self.stats.fuel_consumption):.2f} L",
+                      f"CO2: {sum(self.stats.emissions) / 1000:.2f} kg"]
+        ax.text(0.05, 0.95, "\n".join(lines), transform=ax.transAxes,
+                va='top', family='monospace', fontsize=10,
+                bbox=dict(boxstyle='round', facecolor='lightgray', alpha=0.8))
+
         plt.tight_layout()
-        
         if save_figure:
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            filename = f"TRAFI_dashboard_{timestamp}.png"
-            plt.savefig(filename, dpi=150, bbox_inches='tight')
-            print(f"\n📊 Dashboard saved as: {filename}")
-        
+            ts_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+            fn = f"TRAFI_dashboard_{ts_str}.png"
+            plt.savefig(fn, dpi=150, bbox_inches='tight')
+            print(f"\n📊 Saved: {fn}")
         plt.show()
-    
-    def export_results(self, filename_prefix="TRAFI_results"):
-        """Export simulation results to files"""
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        
-        # Export trajectories
-        trajectories = {
+
+    # ---- Export ---------------------------------------------------------
+    def export_results(self, prefix="TRAFI_results"):
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        payload = {
             "metadata": {
-                "simulation_name": "TRAFI",
-                "timestamp": timestamp,
-                "time_step": self.dt,
+                "timestamp": ts,
+                "dt": self.dt,
                 "total_steps": self.total_steps,
                 "road_length": self.road_length,
                 "car_following_model": self.car_following_model,
-                "enable_signals": self.enable_signals
+                "signal_mode": self.signal_mode,
+                "num_intersections": len(self.intersections),
             },
-            "vehicles": []
+            "vehicles": [
+                {
+                    "id": v["id"],
+                    "route": v["route"],
+                    "start_time": v["start_time"],
+                    "actual_start_time": v["actual_start_time"],
+                    "total_distance": v["total_distance"],
+                    "waiting_time": v["waiting_time"],
+                    "trajectory": v["trajectory"],
+                }
+                for v in self.finished_vehicles
+            ],
         }
-        
-        for vehicle in self.finished_vehicles:
-            trajectories["vehicles"].append({
-                "id": vehicle["id"],
-                "route": vehicle["route"],
-                "start_time": vehicle["start_time"],
-                "total_travel_time": vehicle["trajectory"][-1]["time"] if vehicle["trajectory"] else 0,
-                "total_distance": vehicle["total_distance"],
-                "average_speed": vehicle["total_distance"] / (vehicle["trajectory"][-1]["time"] if vehicle["trajectory"] else 1),
-                "waiting_time": vehicle["waiting_time"],
-                "trajectory": vehicle["trajectory"]
-            })
-        
-        traj_filename = f"{filename_prefix}_trajectories_{timestamp}.json"
-        with open(traj_filename, 'w') as f:
-            json.dump(trajectories, f, indent=2)
-        
-        # Export statistics
-        stats = {
-            "travel_times": self.stats.travel_times,
-            "average_speeds": self.stats.average_speeds,
-            "delays": self.stats.delays,
-            "waiting_times": self.stats.waiting_times,
-            "fuel_consumption": self.stats.fuel_consumption,
-            "emissions": self.stats.emissions,
-            "time_series": self.stats.time_series_data
-        }
-        
-        stats_filename = f"{filename_prefix}_statistics_{timestamp}.json"
-        with open(stats_filename, 'w') as f:
-            json.dump(stats, f, indent=2)
-        
-        print(f"\n💾 Results exported to:")
-        print(f"   • {traj_filename}")
-        print(f"   • {stats_filename}")
-
-    def get_rl_state(self):
-        avg_speed = self.stats.time_series_data["speed"][-1] if self.stats.time_series_data["speed"] else 0
-        queue = self.stats.time_series_data["queue_length"][-1] if self.stats.time_series_data["queue_length"] else 0
-        density = self.stats.time_series_data["density"][-1] if self.stats.time_series_data["density"] else 0
-        return np.array([avg_speed, queue, density], dtype=np.float32)
-    # ----------------------------- 
-    # RL multi-intersection step
-    # -----------------------------
-    def rl_step(self, step):
-        """
-        Multi-intersection RL control
-        """
-        sim_time = step * self.dt
-
-        for iid, signal in self.traffic_signals.items():
-
-            # -------- STATE --------
-            queue = 0
-            speed_sum = 0
-            count = 0
-
-            for road in INTERSECTIONS[iid]:
-                vehicles = self.road_network.get_vehicles_on_road(road)
-                for v in vehicles:
-                    speed_sum += v["speed"]
-                    count += 1
-                    if v["speed"] < 0.1:  # stopped vehicle
-                        queue += 1
-
-            avg_speed = speed_sum / max(1, count)
-
-            # -------- ACTION --------
-            # Random policy for now (replace with PPO/DQN later)
-            action = np.random.choice([0, 1])
-
-            # Manual phase switch
-            current_phase = signal.get_phase(0)  # we can use road 0 for reference
-            if action == 1:
-                if current_phase == "green":
-                    signal.current_time = (signal.current_time + signal.green_time) % signal.cycle_time
-                else:
-                    signal.current_time = (signal.current_time + (signal.cycle_time - signal.green_time)) % signal.cycle_time
-
-            # -------- REWARD --------
-            reward = 0.6 * avg_speed - 1.2 * queue
-
-            # (Optional: store reward for learning later)
+        traj_fn = f"{prefix}_trajectories_{ts}.json"
+        with open(traj_fn, "w") as f:
+            json.dump(payload, f, indent=2)
+        stats_fn = f"{prefix}_statistics_{ts}.json"
+        with open(stats_fn, "w") as f:
+            json.dump({
+                "travel_times": self.stats.travel_times,
+                "average_speeds": self.stats.average_speeds,
+                "delays": self.stats.delays,
+                "waiting_times": self.stats.waiting_times,
+                "fuel_consumption": self.stats.fuel_consumption,
+                "emissions": self.stats.emissions,
+                "time_series": self.stats.time_series,
+            }, f, indent=2)
+        print(f"\n💾 Exported:\n  • {traj_fn}\n  • {stats_fn}")
 
 
-    def get_rl_reward(self):
-        avg_speed = self.stats.time_series_data["speed"][-1] if self.stats.time_series_data["speed"] else 0
-        queue = self.stats.time_series_data["queue_length"][-1] if self.stats.time_series_data["queue_length"] else 0
-        delay = np.mean(self.stats.delays[-5:]) if self.stats.delays else 0
-        stopped = sum(1 for v in self.vehicles if v["speed"] < 0.1)
-
-        reward = (
-            0.6 * avg_speed
-            - 1.2 * queue
-            - 0.4 * delay
-            - 0.2 * stopped
-        )
-
-        return reward
-
-    def rl_step(self, step):
-        state = self.get_rl_state()
-
-        # Temporary random policy (replace with PPO/DQN)
-        action = np.random.choice([0, 1])
-
-        self.traffic_signal.apply_action(action, step * self.dt)
-
-        reward = self.get_rl_reward()
-
-        return state, action, reward
-
-    def get_intersection_id(self, road_name):
-        for iid, roads in INTERSECTIONS.items():
-            if road_name in roads:
-                return iid
-        return None
-
-
-
-# -------------------------
-# Command Line Interface
-# -------------------------
+# =========================================================================
+# CLI
+# =========================================================================
 def main():
-    """Main function to run TRAFI simulator from command line"""
     parser = argparse.ArgumentParser(
-        description="TRAFI - Traffic Flow Simulator",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-Examples:
-  python trafi.py --flow flow_17_17_turn.json
-  python trafi.py --flow flow_17_17_turn.json --steps 500 --dt 0.5 --model IDM
-  python trafi.py --flow flow_17_17_turn.json --no-signals --export
-  python trafi.py --steps 200 --road-length 150 --model GIPPS --visualize
-        """
-    )
-    
-    parser.add_argument("--flow", type=str, default="flow_17_17_turn.json",
-                       help="Path to flow JSON file (optional, uses sample data if not provided)")
-    parser.add_argument("--steps", type=int, default=300,
-                       help="Number of simulation steps (default: 300)")
-    parser.add_argument("--dt", type=float, default=1.0,
-                       help="Time step in seconds (default: 1.0)")
-    parser.add_argument("--road-length", type=float, default=100.0,
-                       help="Length of each road segment in meters (default: 100)")
-    parser.add_argument("--model", type=str, default="IDM",
-                       choices=["IDM", "GIPPS", "SAFE"],
-                       help="Car-following model to use (default: IDM)")
-    parser.add_argument("--no-signals", action="store_true",
-                       help="Disable traffic signals")
-    parser.add_argument("--visualize", action="store_true",
-                       help="Show visualization dashboard")
-    parser.add_argument("--export", action="store_true",
-                       help="Export results to JSON files")
-    parser.add_argument("--save-plot", action="store_true",
-                       help="Save visualization as PNG file")
-    
+        description="TRAFI - Traffic Flow Simulator (17x17 grid ready)")
+    parser.add_argument("--flow", type=str, default="flow_17_17_turn.json")
+    parser.add_argument("--steps", type=int, default=300)
+    parser.add_argument("--dt", type=float, default=1.0)
+    parser.add_argument("--road-length", type=float, default=100.0)
+    parser.add_argument("--model", choices=["IDM", "GIPPS", "SAFE"], default="IDM")
+    parser.add_argument("--no-signals", action="store_true")
+    parser.add_argument("--signal-mode", choices=["RL", "FIXED"], default="RL")
+    parser.add_argument("--min-green", type=float, default=5.0)
+    parser.add_argument("--visualize", action="store_true")
+    parser.add_argument("--save-plot", action="store_true")
+    parser.add_argument("--export", action="store_true")
+    parser.add_argument("--rl-demo", action="store_true",
+                        help="Run with a random RL policy to exercise the interface")
     args = parser.parse_args()
-    
-    print("\n" + "="*70)
+
+    print("\n" + "=" * 70)
     print("🚗 TRAFI - Traffic Flow Simulator")
-    print("="*70)
-    
+    print("=" * 70)
+
     try:
-        # Initialize simulator
-        simulator = TRAFI_Simulator(
+        sim = TRAFI_Simulator(
             flow_file=args.flow,
             dt=args.dt,
             total_steps=args.steps,
             road_length=args.road_length,
             car_following_model=args.model,
-            enable_signals=not args.no_signals
+            enable_signals=not args.no_signals,
+            signal_mode=args.signal_mode,
+            min_green=args.min_green,
         )
-        
-        # Run simulation
-        statistics = simulator.run()
-        
-        # Display results
-        statistics.print_summary()
-        
-        # Visualize if requested
+
+        # Optional RL demo: random per-intersection actions
+        actions_fn = None
+        if args.rl_demo:
+            rng = np.random.default_rng(42)
+
+            def actions_fn(step):
+                if step % int(sim.min_green) != 0:
+                    return None  # only try to switch every min_green steps
+                return {iid: int(rng.integers(0, 2))
+                        for iid in sim.traffic_signals}
+
+        stats = sim.run(actions_fn=actions_fn)
+        stats.print_summary()
+
         if args.visualize:
-            print("\n📈 Generating visualization dashboard...")
-            simulator.visualize_results(save_figure=args.save_plot)
-        
-        # Export results if requested
+            sim.visualize_results(save_figure=args.save_plot)
         if args.export:
-            simulator.export_results()
-        
-        print("\n🎉 TRAFI simulation completed successfully!")
-        
+            sim.export_results()
+
+        print("\n🎉 TRAFI simulation completed successfully")
+
     except KeyboardInterrupt:
-        print("\n\n⚠️ Simulation interrupted by user")
+        print("\n⚠️ Interrupted")
         sys.exit(1)
     except Exception as e:
-        print(f"\n❌ Error during simulation: {e}")
+        print(f"\n❌ Error: {e}")
         import traceback
         traceback.print_exc()
         sys.exit(1)
 
-# -------------------------
-# Run as standalone script
-# -------------------------
+
 if __name__ == "__main__":
     main()
-
-
-    
