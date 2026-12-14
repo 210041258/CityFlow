@@ -1,33 +1,38 @@
 #!/usr/bin/env python3
 """
 Replay File Analysis Tool (Production-Ready)
+=============================================
 
-This tool embodies rigorous statistical standards for traffic dynamics analysis.
-It prioritizes mechanistic interpretation, penalizes overfitting via AIC/BIC,
-and implements streaming architecture for scalability.
+Mechanistic, AIC/BIC-penalized traffic dynamics analysis with streaming
+ingestion for scalability.
+
+Numerical safety
+----------------
+All logistic/exponential evaluations go through overflow-safe helpers
+(`safe_sigmoid`, `safe_logistic`, `safe_exp`) so extreme parameters
+never raise `OverflowError` or produce `nan`/`inf`.
+
+Fractional-key contract
+-----------------------
+Metrics like `congestion_level`, `peak_ratio`, `volatility`,
+`above_mean_fraction` obey the same `[0, 1]` bounded contract as the
+ratio primitives in `multi_attack_training.py`.  Division is guarded
+via `safe_ratio`; ratios are clamped via `clamped_ratio`.
 
 Usage:
-    python main.py <replay_file> [--model TYPE] [--compare] [--plot] [--dynamics]
-
-Examples:
-    python main.py replay.txt --model logistic
-    python main.py replay.txt --compare          # Compare all models
-    python main.py replay.txt --dynamics         # Traffic dynamics analysis
-    python main.py replay.txt --plot             # Show visualization
+    python current.py <replay_file> [--model TYPE] [--compare] [--plot] [--dynamics]
 """
 
 import sys
 import argparse
 import math
 
-# Check for numpy
 try:
     import numpy as np
 except ImportError:
     print("Error: NumPy is required. Please install it via 'pip install numpy'.")
     sys.exit(1)
 
-# Check for scipy (required for non-linear models)
 try:
     from scipy.optimize import curve_fit
     from scipy.signal import find_peaks
@@ -36,7 +41,6 @@ except ImportError:
     HAS_SCIPY = False
     print("Warning: SciPy not found. Exponential and Logistic models will be disabled.")
 
-# Visualization (Optional)
 try:
     import matplotlib.pyplot as plt
     HAS_MATPLOTLIB = True
@@ -44,34 +48,81 @@ except ImportError:
     HAS_MATPLOTLIB = False
     print("Warning: Matplotlib not found. Visualization disabled.")
 
-# ----------------------------------------------------------------------
+
+# ===========================================================================
+# NUMERICAL PRIMITIVES
+# ===========================================================================
+def _require_finite(*values):
+    for v in values:
+        if not math.isfinite(v):
+            raise ValueError(f"Expected finite value, got {v!r}")
+
+
+def safe_sigmoid(z):
+    """Overflow-safe 1 / (1 + exp(-z)) for any finite z."""
+    _require_finite(z)
+    if z >= 0.0:
+        return 1.0 / (1.0 + math.exp(-z))
+    ez = math.exp(z)
+    return ez / (1.0 + ez)
+
+
+def safe_logistic(x, L, k, x0):
+    """Overflow-safe L / (1 + exp(-k*(x - x0)))."""
+    _require_finite(x, L, k, x0)
+    if L < 0.0:
+        raise ValueError(f"L must be non-negative, got {L}")
+    if k <= 0.0:
+        raise ValueError(f"k must be positive, got {k}")
+    return L * safe_sigmoid(k * (x - x0))
+
+
+def safe_exp(z):
+    """Overflow-safe exp(z) returning 0 or inf at extremes."""
+    _require_finite(z)
+    if z > 700.0:
+        return float("inf")
+    if z < -700.0:
+        return 0.0
+    return math.exp(z)
+
+
+def safe_ratio(numerator, denominator, default=0.0):
+    """Return numerator/denominator, guarding tiny denominators."""
+    _require_finite(numerator, denominator)
+    if abs(denominator) < 1e-12:
+        return default
+    return numerator / denominator
+
+
+def clamped_ratio(numerator, denominator):
+    """Return numerator/denominator clipped to [0, 1]."""
+    return min(1.0, max(0.0, safe_ratio(numerator, denominator)))
+
+
+def inverted_ratio(value, reference):
+    """Return 1 - clamp(value/reference) in [0, 1]."""
+    if reference <= 0.0:
+        raise ValueError(f"Reference must be positive, got {reference}")
+    return 1.0 - clamped_ratio(value, reference)
+
+
+# ===========================================================================
 # 1. Scalable Data Architecture (Streaming)
-# ----------------------------------------------------------------------
+# ===========================================================================
 def get_vehicle_counts_stream(filename):
-    """
-    Generator that streams vehicle counts from the file.
-    This avoids loading the entire dataset (positions, angles, etc.) into memory,
-    adhering to scalable architecture requirements for large replay files.
-    
-    Yields:
-        int: Vehicle count for each frame
-    """
+    """Yield vehicle count per frame without loading full data."""
+    line_num = 0
     try:
-        with open(filename, 'r') as f:
+        with open(filename, "r") as f:
             for line_num, line in enumerate(f, 1):
                 line = line.strip()
-                if not line: continue
-                
-                # Basic validation: must contain separator
-                if ';' not in line: continue
-                
-                # We only need the vehicle part (before semicolon) for counts
-                veh_str = line.split(';')[0]
-                
-                # Count entries: vehicles are comma-separated
-                # Filter empty strings that result from trailing commas
-                count = sum(1 for v in veh_str.split(',') if v.strip())
-                
+                if not line:
+                    continue
+                if ";" not in line:
+                    continue
+                veh_str = line.split(";", 1)[0]
+                count = sum(1 for v in veh_str.split(",") if v.strip())
                 yield count
     except FileNotFoundError:
         print(f"Error: File '{filename}' not found.")
@@ -79,326 +130,304 @@ def get_vehicle_counts_stream(filename):
     except Exception as e:
         print(f"Warning: Error parsing line {line_num}: {e}")
 
+
 def parse_full_data(filename):
-    """
-    Parses full data (coordinates, lights, angles, etc.). 
-    Use only if detailed spatial analysis is needed.
-    For growth modeling, get_vehicle_counts_stream is preferred.
-    
-    Returns:
-        tuple: (counts array, frames list)
-    """
+    """Parse full frame data (vehicles, lights)."""
     frames = []
     counts = []
-    with open(filename, 'r') as f:
-        for line in f:
-            line = line.strip()
-            if not line or ';' not in line: continue
-            veh_str, tl_str = line.split(';')
-            
-            vehicles = []
-            for entry in veh_str.split(','):
-                if not entry: continue
-                tokens = entry.strip().split()
-                if len(tokens) != 7: continue
-                vehicles.append({
-                    'x': float(tokens[0]), 'y': float(tokens[1]),
-                    'angle': float(tokens[2]), 'name': tokens[3],
-                    'status': int(tokens[4]), 'length': float(tokens[5]),
-                    'width': float(tokens[6])
-                })
-            
-            traffic_lights = {}
-            for entry in tl_str.split(','):
-                if not entry: continue
-                tokens = entry.strip().split()
-                if len(tokens) != 4: continue
-                traffic_lights[tokens[0]] = tokens[1:4]
+    line_num = 0
+    try:
+        with open(filename, "r") as f:
+            for line_num, line in enumerate(f, 1):
+                line = line.strip()
+                if not line or ";" not in line:
+                    continue
+                veh_str, tl_str = line.split(";", 1)
 
-            frames.append({'vehicles': vehicles, 'traffic_lights': traffic_lights})
-            counts.append(len(vehicles))
+                vehicles = []
+                for entry in veh_str.split(","):
+                    if not entry.strip():
+                        continue
+                    tokens = entry.strip().split()
+                    if len(tokens) != 7:
+                        continue
+                    try:
+                        vehicles.append({
+                            "x": float(tokens[0]), "y": float(tokens[1]),
+                            "angle": float(tokens[2]), "name": tokens[3],
+                            "status": int(tokens[4]),
+                            "length": float(tokens[5]),
+                            "width": float(tokens[6]),
+                        })
+                    except ValueError:
+                        continue
+
+                traffic_lights = {}
+                for entry in tl_str.split(","):
+                    if not entry.strip():
+                        continue
+                    tokens = entry.strip().split()
+                    if len(tokens) != 4:
+                        continue
+                    traffic_lights[tokens[0]] = tokens[1:4]
+
+                frames.append({"vehicles": vehicles, "traffic_lights": traffic_lights})
+                counts.append(len(vehicles))
+    except FileNotFoundError:
+        print(f"Error: File '{filename}' not found.")
+        return np.array([]), []
+    except Exception as e:
+        print(f"Warning: Error parsing line {line_num}: {e}")
     return np.array(counts), frames
 
-# ----------------------------------------------------------------------
+
+# ===========================================================================
 # 2. Statistical Framework (AIC/BIC)
-# ----------------------------------------------------------------------
+# ===========================================================================
 def calculate_information_criteria(n, k, rss):
-    """
-    Calculates AIC and BIC to penalize model complexity.
-    Addresses the limitation of relying solely on R-squared.
-    
-    Args:
-        n: Number of data points
-        k: Number of model parameters
-        rss: Residual sum of squares
-        
-    Returns:
-        tuple: (AIC, BIC) values
-    """
+    """AIC and BIC for model comparison."""
     if rss <= 0 or n <= k:
-        return float('inf'), float('inf')
-    
-    # AIC = n * ln(RSS/n) + 2k
-    aic = n * np.log(rss / n) + 2 * k
-    # BIC = n * ln(RSS/n) + k * ln(n)
-    bic = n * np.log(rss / n) + k * np.log(n)
-    return aic, bic
+        return float("inf"), float("inf")
+    return (
+        n * np.log(rss / n) + 2 * k,
+        n * np.log(rss / n) + k * np.log(n),
+    )
+
 
 def calculate_stats(n, k, rss, y_true, y_pred):
-    """
-    Calculates R-squared, AIC, and BIC.
-    
-    Args:
-        n: Number of data points
-        k: Number of parameters
-        rss: Residual sum of squares
-        y_true: Observed values
-        y_pred: Predicted values
-    """
-    # R-squared
-    ss_tot = np.sum((y_true - np.mean(y_true)) ** 2)
-    r2 = 1 - (rss / ss_tot) if ss_tot != 0 else 1.0
-
+    """R², AIC, BIC with safe SS_tot handling."""
+    ss_tot = float(np.sum((y_true - np.mean(y_true)) ** 2))
+    r2 = 1.0 - safe_ratio(rss, ss_tot, 1.0) if ss_tot > 0 else 1.0
     aic, bic = calculate_information_criteria(n, k, rss)
-        
     return r2, aic, bic
 
-# ----------------------------------------------------------------------
+
+# ===========================================================================
 # 3. Mechanistic & Empirical Modeling
-# ----------------------------------------------------------------------
+# ===========================================================================
 def fit_logistic_mechanistic(x, y):
-    """
-    Fits Logistic Model: y = L / (1 + e^(-k(x - x0)))
-    Provides physical interpretation of parameters (Carrying Capacity, Inflection).
-    
-    Returns:
-        dict: Model results with interpretation
-    """
-    if not HAS_SCIPY: return {"error": "SciPy required."}
-    
-    func = lambda x, L, k, x0: L / (1 + np.exp(-k * (x - x0)))
-    
-    # Robust initial guesses
-    L_guess = max(y) * 1.05
-    x0_guess = x[len(y)//2] 
+    """Fit y = L / (1 + exp(-k*(x - x0))) with overflow-safe prediction."""
+    if not HAS_SCIPY:
+        return {"error": "SciPy required."}
+
+    def _fit_func(xx, L, k, x0):
+        return L / (1 + np.exp(-k * (xx - x0)))
+
+    if len(y) == 0:
+        return {"error": "No data points for logistic fit."}
+
+    L_guess = float(max(y)) * 1.05 if max(y) > 0 else 1.0
+    x0_guess = float(x[len(y) // 2])
     k_guess = 0.01
-    
+
     try:
-        popt, pcov = curve_fit(func, x, y, p0=[L_guess, k_guess, x0_guess], maxfev=10000)
-        L, k, x0 = popt
-        y_pred = func(x, L, k, x0)
-        rss = np.sum((y - y_pred) ** 2)
-        
-        r2 = 1 - (rss / np.sum((y - np.mean(y)) ** 2))
-        aic, bic = calculate_information_criteria(len(x), 3, rss)
-        
+        popt, _ = curve_fit(
+            _fit_func, x, y, p0=[L_guess, k_guess, x0_guess], maxfev=10000
+        )
+        L, k, x0 = (float(v) for v in popt)
+
+        if L < 0 or k <= 0:
+            return {"error": f"Non-physical fit: L={L}, k={k}"}
+
+        # Overflow-safe prediction phase
+        y_pred = np.array([safe_logistic(float(xi), L, k, x0) for xi in x])
+        rss = float(np.sum((y - y_pred) ** 2))
+        r2, aic, bic = calculate_stats(len(x), 3, rss, y, y_pred)
+
         return {
             "type": "Logistic (Mechanistic)",
             "equation": f"y = {L:.2f} / (1 + e^(-{k:.4f}(x - {x0:.2f})))",
             "params": {"L": L, "k": k, "x0": x0},
             "r_squared": r2, "aic": aic, "bic": bic,
-            "interpretation": f"Saturation (Carrying Capacity): {L:.1f} vehicles. Inflection point: frame {x0:.1f}."
+            "interpretation": (
+                f"Saturation (Carrying Capacity): {L:.1f} vehicles. "
+                f"Inflection point: frame {x0:.1f}."
+            ),
         }
     except Exception as e:
         return {"error": f"Logistic fit failed: {e}"}
 
+
 def fit_polynomial_empirical(x, y, degree=2):
-    """
-    Fits Polynomial Model: y = ax^2 + bx + c
-    Represents empirical fit without explicit physical mechanism assumptions.
-    
-    Args:
-        x: Independent variable
-        y: Dependent variable
-        degree: Polynomial degree
-        
-    Returns:
-        dict: Model results with interpretation
-    """
+    """Fit y = polynomial of `degree` (empirical, no saturation implied)."""
+    if len(y) <= degree:
+        return {"error": f"Not enough data for degree-{degree} polynomial."}
+
     coefs = np.polyfit(x, y, degree)
     p = np.poly1d(coefs)
     y_pred = p(x)
-    rss = np.sum((y - y_pred) ** 2)
-    
-    r2 = 1 - (rss / np.sum((y - np.mean(y)) ** 2))
-    k = degree + 1
-    aic, bic = calculate_information_criteria(len(x), k, rss)
-    
-    # Formatting equation
+    rss = float(np.sum((y - y_pred) ** 2))
+    r2, aic, bic = calculate_stats(len(x), degree + 1, rss, y, y_pred)
+
     terms = []
     for i, c in enumerate(coefs):
         power = degree - i
-        if abs(c) < 1e-4: continue
-        if power == 0: terms.append(f"{c:.4f}")
-        elif power == 1: terms.append(f"{c:.4f}*x")
-        else: terms.append(f"{c:.4f}*x^{power}")
-        
+        if abs(c) < 1e-4:
+            continue
+        if power == 0:
+            terms.append(f"{c:.4f}")
+        elif power == 1:
+            terms.append(f"{c:.4f}*x")
+        else:
+            terms.append(f"{c:.4f}*x^{power}")
     eq = "y = " + " + ".join(terms) if terms else "y = 0"
-        
+
     return {
         "type": f"Polynomial (Empirical, deg {degree})",
         "equation": eq,
         "params": coefs.tolist(),
         "r_squared": r2, "aic": aic, "bic": bic,
-        "interpretation": "Empirical curvature fit. No explicit physical saturation limit implied."
+        "interpretation": (
+            "Empirical curvature fit. No explicit physical saturation limit."
+        ),
     }
 
+
 def fit_exponential_model(x, y):
-    """Fits y = a * exp(b * x)"""
+    """Fit y = a * exp(b * x) with overflow-safe prediction."""
     if not HAS_SCIPY:
         return {"error": "SciPy required for exponential fit."}
-    
-    # Model: y = a * e^(bx)
-    func = lambda x, a, b: a * np.exp(b * x)
-    
-    # Initial guess: linear regression on log(y)
+
     mask = y > 0
-    if np.sum(mask) < 2:
+    if int(np.sum(mask)) < 2:
         return {"error": "Not enough positive data points for exponential fit."}
-        
+
     p_guess = np.polyfit(x[mask], np.log(y[mask]), 1)
-    a0 = np.exp(p_guess[1])
-    b0 = p_guess[0]
-    
+    a0 = float(np.exp(p_guess[1]))
+    b0 = float(p_guess[0])
+
+    def _fit_func(xx, a, b):
+        return a * np.exp(b * xx)
+
     try:
-        popt, _ = curve_fit(func, x, y, p0=[a0, b0], maxfev=10000)
-        a, b = popt
-        y_pred = func(x, a, b)
-        rss = np.sum((y - y_pred) ** 2)
+        popt, _ = curve_fit(_fit_func, x, y, p0=[a0, b0], maxfev=10000)
+        a, b = (float(v) for v in popt)
+
+        # Overflow-safe prediction
+        y_pred = np.array([a * safe_exp(b * float(xi)) for xi in x])
+        rss = float(np.sum((y - y_pred) ** 2))
         r2, aic, bic = calculate_stats(len(x), 2, rss, y, y_pred)
-        
-        eq = f"y = {a:.4f} * e^({b:.4f} * x)"
+
         return {
             "type": "Exponential",
-            "equation": eq,
-            "r_squared": r2,
-            "aic": aic,
-            "bic": bic,
-            "params": [a, b]
+            "equation": f"y = {a:.4f} * e^({b:.4f} * x)",
+            "r_squared": r2, "aic": aic, "bic": bic,
+            "params": [a, b],
         }
     except Exception as e:
-        return {"error": f"Exponential fit failed: {str(e)}"}
+        return {"error": f"Exponential fit failed: {e}"}
 
-# ----------------------------------------------------------------------
+
+# ===========================================================================
 # 4. Analysis Functions
-# ----------------------------------------------------------------------
+# ===========================================================================
 def analyze_replay_growth(filename):
-    """Basic growth statistics."""
     counts, frames = parse_full_data(filename)
-    if frames is None or not frames:
+    if len(frames) == 0:
         return {"error": "No frames found or file not found."}
-
     n = len(counts)
-    avg = sum(counts) / n if n else 0
     return {
         "frame_count": n,
         "counts": counts.tolist(),
-        "average": avg,
-        "min": min(counts),
-        "max": max(counts)
+        "average": float(sum(counts)) / n if n else 0.0,
+        "min": int(min(counts)),
+        "max": int(max(counts)),
     }
 
+
 def run_comparison(x, y):
-    """Runs all available models and compares them."""
+    """Compare Linear / Quadratic / Exponential / Logistic by AIC."""
     results = []
-    
-    # 1. Linear (Poly deg 1)
-    res_lin = fit_polynomial_empirical(x, y, 1)
-    if "error" not in res_lin: results.append(res_lin)
-    
-    # 2. Quadratic (Poly deg 2)
-    res_quad = fit_polynomial_empirical(x, y, 2)
-    if "error" not in res_quad: results.append(res_quad)
-    
-    # 3. Exponential
+
+    for name, fn in (
+        ("lin", lambda: fit_polynomial_empirical(x, y, 1)),
+        ("quad", lambda: fit_polynomial_empirical(x, y, 2)),
+    ):
+        r = fn()
+        if "error" not in r:
+            results.append(r)
+
     if HAS_SCIPY:
-        res_exp = fit_exponential_model(x, y)
-        if "error" not in res_exp: results.append(res_exp)
-        
-        # 4. Logistic (Mechanistic)
-        res_log = fit_logistic_mechanistic(x, y)
-        if "error" not in res_log: results.append(res_log)
-            
-    # Sort by AIC (lower is better)
-    results.sort(key=lambda k: k['aic'])
-    
+        for fn in (lambda: fit_exponential_model(x, y),
+                   lambda: fit_logistic_mechanistic(x, y)):
+            r = fn()
+            if "error" not in r:
+                results.append(r)
+
+    results.sort(key=lambda k: k["aic"])
     return results
 
-# ----------------------------------------------------------------------
-# 5. Traffic Dynamics Analysis Functions
-# ----------------------------------------------------------------------
-def analyze_traffic_dynamics(vehicle_counts, window_size=10, iqr_factor=1.5, peak_prominence=None):
-    """
-    Performs comprehensive traffic analysis: Growth, Congestion, and Trend Prediction.
-    
-    Args:
-        vehicle_counts (list/array): Raw vehicle counts per frame.
-        window_size (int): Window size for rolling average and regression.
-        iqr_factor (float): Sensitivity for significant growth detection (Default 1.5).
-        peak_prominence (float): Minimum prominence for congestion peaks. 
-                                 If None, defaults to 1 standard deviation.
-                                 
-    Returns:
-        dict: Dictionary containing all computed arrays and indices.
-    """
-    counts = np.array(vehicle_counts)
+
+# ===========================================================================
+# 5. Traffic Dynamics Analysis
+# ===========================================================================
+def analyze_traffic_dynamics(vehicle_counts, window_size=10,
+                             iqr_factor=1.5, peak_prominence=None):
+    """Comprehensive traffic dynamics — growth, congestion, trend, fractional keys."""
+    counts = np.asarray(vehicle_counts, dtype=float)
     n_frames = len(counts)
-    
-    # ---- 1. Growth Analysis (Robust) ----
+
+    if n_frames == 0:
+        return {"error": "No frames provided."}
+
+    # ---- Growth ----
     growth_rates = np.diff(counts, prepend=0)
-    
-    # Relative Growth: (change / previous_count)
     relative_growth = np.zeros(n_frames)
     prev_counts = counts[:-1]
     valid_mask = prev_counts > 0
-    
-    relative_growth[1:][valid_mask] = growth_rates[1:][valid_mask] / prev_counts[valid_mask]
+    relative_growth[1:][valid_mask] = (
+        growth_rates[1:][valid_mask] / prev_counts[valid_mask]
+    )
 
-    # Significant Growth Detection (using IQR)
     positive_growth = growth_rates[growth_rates > 0]
-    
     if len(positive_growth) > 0:
         q75, q25 = np.percentile(positive_growth, [75, 25])
         iqr = q75 - q25
-        threshold = q75 + (iqr_factor * iqr)
+        threshold = float(q75 + iqr_factor * iqr)
         significant_growth_frames = np.where(growth_rates > threshold)[0].tolist()
     else:
-        threshold = 0
+        threshold = 0.0
         significant_growth_frames = []
 
-    # Cumulative Growth
     cumulative_growth = np.cumsum(growth_rates)
 
-    # ---- 2. Congestion Detection (Improved Peaks) ----
-    height_th = np.mean(counts) + np.std(counts)
-    
+    # ---- Congestion peaks ----
+    mean_c = float(np.mean(counts))
+    std_c = float(np.std(counts))
+    height_th = mean_c + std_c
     if peak_prominence is None:
-        peak_prominence = np.std(counts)
-        
-    peaks, _ = find_peaks(
-        counts, 
-        height=height_th, 
-        prominence=peak_prominence,
-        distance=window_size
-    )
+        peak_prominence = std_c
 
-    # ---- 3. Trend Smoothing (Rolling Average) ----
+    if HAS_SCIPY and n_frames > 2:
+        peaks, _ = find_peaks(
+            counts, height=height_th, prominence=peak_prominence,
+            distance=max(1, window_size),
+        )
+    else:
+        peaks = np.array([], dtype=int)
+
+    # ---- Trend smoothing ----
     kernel = np.ones(window_size) / window_size
-    rolling_avg = np.convolve(counts, kernel, mode='same')
+    rolling_avg = np.convolve(counts, kernel, mode="same")
 
-    # ---- 4. Trend Prediction (Rolling Linear Regression) ----
+    # ---- Trend prediction (rolling linear) ----
     predicted_trend = np.full(n_frames, np.nan)
-    
-    if window_size >= 2:
+    if window_size >= 2 and n_frames >= window_size:
         for i in range(n_frames - window_size + 1):
             window_counts = counts[i : i + window_size]
             window_x = np.arange(window_size)
-            
             coefs = np.polyfit(window_x, window_counts, 1)
-            slope, intercept = coefs[0], coefs[1]
-            
-            next_val = slope * window_size + intercept
-            predicted_trend[i + window_size - 1] = next_val
+            predicted_trend[i + window_size - 1] = (
+                coefs[0] * window_size + coefs[1]
+            )
+
+    # ---- Fractional keys (all in [0, 1]) ----
+    max_c = float(np.max(counts))
+    peak_ratio = clamped_ratio(max_c, max(mean_c, 1e-9))
+    volatility = clamped_ratio(std_c, max(mean_c, 1e-9))
+    above_mean_fraction = float(np.sum(counts > mean_c)) / n_frames
+    positive_growth_fraction = float(np.sum(growth_rates > 0)) / n_frames
+    congestion_severity = inverted_ratio(max_c, max(mean_c + 3 * std_c, 1e-9))
 
     return {
         "growth_rates": growth_rates,
@@ -407,91 +436,99 @@ def analyze_traffic_dynamics(vehicle_counts, window_size=10, iqr_factor=1.5, pea
         "significant_growth_frames": significant_growth_frames,
         "congestion_peaks": peaks,
         "rolling_average": rolling_avg,
-        "predicted_trend": predicted_trend
+        "predicted_trend": predicted_trend,
+        # ---- fractional keys ----
+        "peak_ratio": peak_ratio,
+        "volatility": volatility,
+        "above_mean_fraction": above_mean_fraction,
+        "positive_growth_fraction": positive_growth_fraction,
+        "congestion_severity": congestion_severity,
     }
 
+
 def run_traffic_dynamics_analysis(x, y, window_size=10, iqr_factor=1.5):
-    """Run the comprehensive traffic dynamics analysis and print results."""
-    results = analyze_traffic_dynamics(y, window_size=window_size, iqr_factor=iqr_factor)
-    
-    print(f"\nTraffic Dynamics Analysis Results")
+    results = analyze_traffic_dynamics(
+        y, window_size=window_size, iqr_factor=iqr_factor,
+    )
+    if "error" in results:
+        print(f"Error: {results['error']}")
+        return results
+
+    print("\nTraffic Dynamics Analysis Results")
     print("=" * 60)
     print(f"Total Frames: {len(y)}")
     print(f"Window Size: {window_size}")
-    print(f"IQR Factor: {iqr_factor}")
+
     print(f"\nGrowth Statistics:")
-    print(f"  - Mean Growth Rate: {np.mean(results['growth_rates']):.2f}")
-    print(f"  - Max Growth Rate: {np.max(results['growth_rates']):.2f}")
-    print(f"  - Min Growth Rate: {np.min(results['growth_rates']):.2f}")
+    print(f"  - Mean Growth Rate: {float(np.mean(results['growth_rates'])):.2f}")
+    print(f"  - Max Growth Rate: {float(np.max(results['growth_rates'])):.2f}")
+    print(f"  - Min Growth Rate: {float(np.min(results['growth_rates'])):.2f}")
     print(f"  - Significant Growth Frames: {results['significant_growth_frames']}")
+    print(f"  - Positive Growth Fraction: {results['positive_growth_fraction']:.3f}")
+
     print(f"\nCongestion Detection:")
-    print(f"  - Peak Frames (Congestion): {results['congestion_peaks'].tolist()}")
+    print(f"  - Peak Frames: {results['congestion_peaks'].tolist()}")
     print(f"  - Number of Peaks: {len(results['congestion_peaks'])}")
+    print(f"  - Peak Ratio (max/mean): {results['peak_ratio']:.3f}")
+    print(f"  - Volatility (std/mean): {results['volatility']:.3f}")
+    print(f"  - Above-Mean Fraction: {results['above_mean_fraction']:.3f}")
+    print(f"  - Congestion Severity: {results['congestion_severity']:.3f}")
+
     print(f"\nTrend Prediction:")
-    valid_preds = results['predicted_trend'][~np.isnan(results['predicted_trend'])]
+    valid_preds = results["predicted_trend"][~np.isnan(results["predicted_trend"])]
     if len(valid_preds) > 0:
-        print(f"  - Average Predicted Value: {np.mean(valid_preds):.2f}")
+        print(f"  - Average Predicted Value: {float(np.mean(valid_preds)):.2f}")
         print(f"  - First 5 Predictions: {valid_preds[:5].tolist()}")
-    
     return results
 
-# ----------------------------------------------------------------------
+
+# ===========================================================================
 # 6. Visualization
-# ----------------------------------------------------------------------
+# ===========================================================================
+def _predict_safe(result, x):
+    """Reconstruct y_pred from a model result, overflow-safe."""
+    if "Logistic" in result["type"]:
+        p = result["params"]
+        return np.array([safe_logistic(float(xi), p["L"], p["k"], p["x0"]) for xi in x])
+    if "Exponential" in result["type"]:
+        a, b = result["params"][0], result["params"][1]
+        return np.array([a * safe_exp(b * float(xi)) for xi in x])
+    return np.poly1d(result["params"])(x)
+
+
 def plot_results(x, y, results, peaks):
-    """Generates interactive plots for model comparison and residuals."""
     if not HAS_MATPLOTLIB:
         print("Matplotlib not installed. Skipping plot.")
         return
 
     plt.figure(figsize=(12, 8))
-    
-    # Plot 1: Data & Fits
+
     plt.subplot(2, 1, 1)
-    plt.scatter(x, y, s=5, alpha=0.5, label='Observed Data', color='gray')
-    
-    colors = ['blue', 'red', 'green', 'orange']
-    for i, res in enumerate(results):
-        if "error" in res: continue
-        # Reconstruct y_pred for plotting
-        if "Logistic" in res['type']:
-            L, k, x0 = res['params']['L'], res['params']['k'], res['params']['x0']
-            y_fit = L / (1 + np.exp(-k * (x - x0)))
-        elif "Exponential" in res['type']:
-            a, b = res['params'][0], res['params'][1]
-            y_fit = a * np.exp(b * x)
-        else:
-            coefs = res['params']
-            p = np.poly1d(coefs)
-            y_fit = p(x)
-            
-        plt.plot(x, y_fit, linewidth=2, label=f"{res['type']} (AIC: {res['aic']:.0f})")
+    plt.scatter(x, y, s=5, alpha=0.5, label="Observed Data", color="gray")
+
+    for res in results:
+        if "error" in res:
+            continue
+        y_fit = _predict_safe(res, x)
+        plt.plot(x, y_fit, linewidth=2,
+                 label=f"{res['type']} (AIC: {res['aic']:.0f})")
 
     if peaks.size > 0:
-        plt.plot(x[peaks], y[peaks], "x", color='black', markersize=10, label='Congestion Peaks')
-        
+        plt.plot(x[peaks], y[peaks], "x", color="black",
+                 markersize=10, label="Congestion Peaks")
+
     plt.title("Traffic Growth Model Comparison")
     plt.xlabel("Frame")
     plt.ylabel("Vehicle Count")
     plt.legend()
     plt.grid(True, alpha=0.3)
 
-    # Plot 2: Residuals
     plt.subplot(2, 1, 2)
-    best_res = results[0] # Assuming sorted by AIC
-    if "Logistic" in best_res['type']:
-        L, k, x0 = best_res['params']['L'], best_res['params']['k'], best_res['params']['x0']
-        y_fit = L / (1 + np.exp(-k * (x - x0)))
-    elif "Exponential" in best_res['type']:
-        a, b = best_res['params'][0], best_res['params'][1]
-        y_fit = a * np.exp(b * x)
-    else:
-        p = np.poly1d(best_res['params'])
-        y_fit = p(x)
-        
+    best_res = results[0]
+    y_fit = _predict_safe(best_res, x)
     residuals = y - y_fit
-    plt.scatter(x, residuals, s=5, color='purple')
-    plt.axhline(0, color='black', linestyle='--')
+    plt.scatter(x, residuals, s=5, color="purple")
+    plt.axhline(0, color="black", linestyle="--")
     plt.title(f"Residuals of Best Model ({best_res['type']})")
     plt.xlabel("Frame")
     plt.ylabel("Residual (Observed - Predicted)")
@@ -500,46 +537,30 @@ def plot_results(x, y, results, peaks):
     plt.tight_layout()
     plt.show()
 
-# ----------------------------------------------------------------------
+
+# ===========================================================================
 # Main CLI
-# ----------------------------------------------------------------------
+# ===========================================================================
 def main():
     parser = argparse.ArgumentParser(
         description="Advanced Traffic Dynamics Analysis - Production Ready",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-Examples:
-    python main.py replay.txt --model linear
-    python main.py replay.txt --model exponential
-    python main.py replay.txt --model logistic
-    python main.py replay.txt --compare          # Compare all models
-    python main.py replay.txt --dynamics         # Traffic dynamics analysis
-    python main.py replay.txt --plot             # Show interactive visualization
-        """
     )
     parser.add_argument("filename", help="Path to the replay file")
-    
+
     group = parser.add_mutually_exclusive_group()
-    group.add_argument("--model", choices=['linear', 'exponential', 'logistic'], 
-                       help="Select a specific model to fit")
-    group.add_argument("--compare", action="store_true", 
-                       help="Compare all available models (Linear, Quadratic, Exponential, Logistic)")
-    group.add_argument("--dynamics", action="store_true", 
-                       help="Run traffic dynamics analysis (Growth, Congestion, Trend)")
-    
-    parser.add_argument("--degree", type=int, default=2, 
-                        help="Polynomial degree if 'linear' is chosen (default: 2)")
-    parser.add_argument("--growth", action="store_true", help="Show basic growth stats only")
-    parser.add_argument("--window", type=int, default=10, 
-                        help="Window size for traffic dynamics analysis (default: 10)")
-    parser.add_argument("--iqr-factor", type=float, default=1.5, 
-                        help="IQR factor for significant growth detection (default: 1.5)")
-    parser.add_argument("--plot", action="store_true", 
-                        help="Show interactive visualization (requires matplotlib)")
-    
+    group.add_argument("--model", choices=["linear", "exponential", "logistic"])
+    group.add_argument("--compare", action="store_true")
+    group.add_argument("--dynamics", action="store_true")
+
+    parser.add_argument("--degree", type=int, default=2)
+    parser.add_argument("--growth", action="store_true")
+    parser.add_argument("--window", type=int, default=10)
+    parser.add_argument("--iqr-factor", type=float, default=1.5)
+    parser.add_argument("--plot", action="store_true")
+
     args = parser.parse_args()
 
-    # 1. Basic Growth Stats
     if args.growth:
         res = analyze_replay_growth(args.filename)
         if "error" in res:
@@ -553,88 +574,75 @@ Examples:
         print(f"Max Vehicles: {res['max']}")
         sys.exit(0)
 
-    # 2. Data Ingestion (Scalable Streaming)
     print(f"Processing {args.filename}...")
-    # Use streaming for memory efficiency
     counts = np.array(list(get_vehicle_counts_stream(args.filename)))
+    if len(counts) == 0:
+        print("Error: No data parsed.")
+        return
     x = np.arange(len(counts))
     y = counts
 
-    if len(y) == 0:
-        print("Error: No data parsed.")
-        return
-
-    # 3. Congestion Detection (for visualization and dynamics)
-    peaks = np.array([])
-    if HAS_SCIPY:
-        height = np.mean(y) + np.std(y)
-        peaks, _ = find_peaks(y, height=height, prominence=np.std(y))
+    peaks = np.array([], dtype=int)
+    if HAS_SCIPY and len(y) > 2:
+        height = float(np.mean(y) + np.std(y))
+        peaks, _ = find_peaks(y, height=height, prominence=float(np.std(y)))
         print(f"Detected {len(peaks)} congestion peaks.")
 
-    # 4. Traffic Dynamics Analysis Mode
     if args.dynamics:
-        run_traffic_dynamics_analysis(x, y, window_size=args.window, iqr_factor=args.iqr_factor)
+        run_traffic_dynamics_analysis(
+            x, y, window_size=args.window, iqr_factor=args.iqr_factor,
+        )
         sys.exit(0)
 
-    # 5. Model Comparison Mode
     if args.compare:
         print(f"\nModel Comparison for '{args.filename}'")
         print("=" * 80)
         results = run_comparison(x, y)
-        
         if not results:
             print("No models could be fitted.")
             sys.exit(1)
-            
+
         print(f"{'Model Type':<30} | {'AIC':<10} | {'BIC':<10} | {'R²':<8}")
         print("-" * 70)
         for r in results:
-            print(f"{r['type']:<30} | {r['aic']:<10.1f} | {r['bic']:<10.1f} | {r['r_squared']:<8.4f}")
-        
-        print("\n" + "=" * 80)
-        print("Recommendation:")
+            print(f"{r['type']:<30} | {r['aic']:<10.1f} | "
+                  f"{r['bic']:<10.1f} | {r['r_squared']:<8.4f}")
+
         best = results[0]
+        print("\n" + "=" * 80)
         print(f"Best Model: {best['type']} (Lowest AIC)")
         print(f"Equation: {best['equation']}")
         if "interpretation" in best:
             print(f"Insight: {best['interpretation']}")
-        
-        # Visualization
+
         if args.plot:
             plot_results(x, y, results, peaks)
-        
         sys.exit(0)
 
-    # 6. Single Model Mode
-    target_model = args.model
-    if not target_model:
-        target_model = 'linear' 
-
-    result = None
-    if target_model == 'linear':
+    target = args.model or "linear"
+    if target == "linear":
         result = fit_polynomial_empirical(x, y, args.degree)
-    elif target_model == 'exponential':
+    elif target == "exponential":
         result = fit_exponential_model(x, y)
-    elif target_model == 'logistic':
+    else:
         result = fit_logistic_mechanistic(x, y)
 
     if result and "error" not in result:
         print(f"Model: {result['type']}")
         print(f"Equation: {result['equation']}")
         print(f"R²: {result['r_squared']:.4f}")
-        if 'aic' in result:
+        if "aic" in result:
             print(f"AIC: {result['aic']:.2f}")
             print(f"BIC: {result['bic']:.2f}")
-        if 'interpretation' in result:
+        if "interpretation" in result:
             print(f"Interpretation: {result['interpretation']}")
     elif result:
-        print("Error:", result['error'])
+        print("Error:", result["error"])
         sys.exit(1)
-    
-    # Visualization for single model
+
     if args.plot and result and "error" not in result:
         plot_results(x, y, [result], peaks)
 
+
 if __name__ == "__main__":
     main()
-
