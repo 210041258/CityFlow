@@ -28,6 +28,8 @@ E         comparison failed
 E         Obtained: 1000000.0
 E         Expected: 1.0 ± 1.0e-06
 
+
+
 tests/python/test_multi_attack_training.py:366: AssertionError
 =========================== short test summary info ============================
 FAILED tests/python/test_multi_attack_training.py::test_degree_of_saturation_uses_safe_ratio_and_preserves_oversaturation
