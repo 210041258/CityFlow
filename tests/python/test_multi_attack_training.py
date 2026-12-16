@@ -1,6 +1,33 @@
 """
 test_multi_attack_training.py
 =============================
+$ cd /root/CityFlow && python3 -m venv .venv && .venv/bin/python -m pip install numpy pytest --quiet && .venv/bin/python -m pytest -q tests/python/test_multi_attack_training.py && .venv/bin/python -m py_compile cityflow_features/inspect/multi_attack_training.py tests/python/test_multi_attack_training.py
+...............................................F.....................sss [ 66%]
+sssssssssssssssssssssssssssssssssssss                                    [100%]
+=================================== FAILURES ===================================
+____ test_degree_of_saturation_uses_safe_ratio_and_preserves_oversaturation ____
+
+    def test_degree_of_saturation_uses_safe_ratio_and_preserves_oversaturation():
+        # X may exceed 1 for oversaturated conditions
+        assert MAT.degree_of_saturation(150.0, 100.0) == pytest.approx(1.5)
+        assert MAT.degree_of_saturation(50.0, 100.0) == pytest.approx(0.5)
+        assert MAT.degree_of_saturation(-5.0, 100.0) == 0.0
+        # Zero capacity must not raise
+>       assert MAT.degree_of_saturation(1.0, 0.0) == pytest.approx(1.0)
+E       assert 1000000.0 == 1.0 ± 1.0e-06
+E         
+E         comparison failed
+E         Obtained: 1000000.0
+E         Expected: 1.0 ± 1.0e-06
+
+tests/python/test_multi_attack_training.py:366: AssertionError
+=========================== short test summary info ============================
+FAILED tests/python/test_multi_attack_training.py::test_degree_of_saturation_uses_safe_ratio_and_preserves_oversaturation
+1 failed, 68 passed, 40 skipped in 0.29s
+<shellId: 43 completed with exit code 1>
+
+=============================
+
 
 Unit tests for ``multi_attack_training``.
 
