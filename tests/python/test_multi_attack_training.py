@@ -1,6 +1,6 @@
 """
 
-The full repository suite is not green. The native cityflow extension cannot build because src/utility/utility.cpp:204 references undeclared value. After excluding native-dependent and collection-blocked tests, the remaining suite reported 44 failed, 274 passed, 40 skipped (plus 150 passing subtests), mainly in reward and trip-reward tests.
+The full repository suite is not green. The native cityflow extension cannot build because utility.cpp:204 references undeclared value. After excluding native-dependent and collection-blocked tests, the remaining suite reported 44 failed, 274 passed, 40 skipped (plus 150 passing subtests), mainly in reward and trip-reward tests.
 
 
 
