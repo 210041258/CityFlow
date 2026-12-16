@@ -81,6 +81,8 @@ Two layers of coverage:
    dataset's severity scoring.
 """
 
+import csv
+import json
 import importlib.util
 import math
 import sys
@@ -197,6 +199,59 @@ def test_profile_overrides_are_applied_to_generated_datasets(tmp_path, monkeypat
     assert configs[1].naturals[0].demand_multiplier == (
         MAT.ATTACK_PROFILES[1].demand_multiplier
     )
+
+
+def test_training_reads_generated_snr_column_and_counts_rows_once(tmp_path):
+    dataset_path = tmp_path / "attack.csv"
+    fields = [
+        "Queues_Per_Intersection",
+        "Phases_Per_Intersection",
+        "Total_Queue",
+        "Crypto_Latency_MS",
+        "Datagram_Valid",
+        "Residual_BER",
+        "Packet_Error_Prob",
+        "SNR_dB",
+    ]
+    rows = [
+        {
+            "Queues_Per_Intersection": json.dumps([3.0]),
+            "Phases_Per_Intersection": json.dumps([0]),
+            "Total_Queue": 3.0,
+            "Crypto_Latency_MS": 1.0,
+            "Datagram_Valid": "true",
+            "Residual_BER": 1e-5,
+            "Packet_Error_Prob": 0.1,
+            "SNR_dB": 15.0,
+        },
+        {
+            "Queues_Per_Intersection": json.dumps([4.0]),
+            "Phases_Per_Intersection": json.dumps([1]),
+            "Total_Queue": 4.0,
+            "Crypto_Latency_MS": 2.0,
+            "Datagram_Valid": "false",
+            "Residual_BER": 1e-4,
+            "Packet_Error_Prob": 0.2,
+            "SNR_dB": 10.0,
+        },
+    ]
+    with dataset_path.open("w", newline="", encoding="utf-8") as file:
+        writer = csv.DictWriter(file, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(rows)
+
+    result = MAT.train_one_attack(
+        MAT.ATTACK_PROFILES[0],
+        dataset_path,
+        num_intersections=1,
+        max_steps=2,
+        seed=17,
+        episodes=3,
+    )
+
+    assert result.rows == 2
+    assert result.valid_rows == 1
+    assert result.episodes == 3
 
 
 def test_recap_formula_honors_custom_signatures_and_weights():

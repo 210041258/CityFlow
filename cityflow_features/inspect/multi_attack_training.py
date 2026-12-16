@@ -1303,6 +1303,10 @@ def train_one_attack(
     overrides = overrides or TrainingOverrides()
     profile = _profile_with_overrides(profile, overrides)
     rows = _read_rows(dataset_path)[:max_steps]
+    valid_rows = sum(
+        row.get("Datagram_Valid", "").strip().lower() == "true"
+        for row in rows
+    )
     n_total = num_intersections
     n_agent = min(n_total, int(round(agent_ratio * n_total)))
     if agent_ratio > 0.0:
@@ -1357,7 +1361,6 @@ def train_one_attack(
     exposure_sum = 0.0
     reduction_sum = 0.0
     threshold_switches = 0
-    valid_rows = 0
     dqn_return = 0.0
     reward_return = 0.0
     switches_total = 0
@@ -1391,10 +1394,7 @@ def train_one_attack(
                 valid = row["Datagram_Valid"].strip().lower() == "true"
                 residual_ber = float(row["Residual_BER"])
                 pkt_err = float(row["Packet_Error_Prob"])
-                snr_db = float(row["SNR_DB"])
-                if valid:
-                    valid_rows += 1
-
+                snr_db = float(row["SNR_dB"])
                 # --- enclose parameters from the dataset row ---
                 x = degree_of_saturation(total_queue, capacity * n_total)
                 g_over_c = green_fraction(phases)
