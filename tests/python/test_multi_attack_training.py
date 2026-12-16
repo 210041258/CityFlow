@@ -121,6 +121,43 @@ def test_attack_encoding_uses_scenario_overrides():
     assert customized != baseline
 
 
+def test_profile_overrides_are_applied_to_generated_datasets(tmp_path, monkeypatch):
+    configs = []
+
+    class CapturingGenerator:
+        def __init__(self, config):
+            configs.append(config)
+
+        def generate(self, output_path):
+            output_path.write_text("test data", encoding="utf-8")
+
+    monkeypatch.setattr(MAT, "DatagramGenerator", CapturingGenerator)
+    overrides = MAT.TrainingOverrides(
+        profile_overrides={
+            "jamming": {
+                "demand_multiplier": 1.6,
+                "snr_db": 2.5,
+                "latency_budget_ms": 9.0,
+            },
+        },
+    )
+
+    paths = MAT.generate_attack_datasets(
+        rows_per_attack=1,
+        out_dir=tmp_path,
+        overrides=overrides,
+    )
+
+    jamming = configs[0]
+    assert paths["jamming"].is_file()
+    assert jamming.naturals[0].demand_multiplier == 1.6
+    assert jamming.naturals[0].snr_db == 2.5
+    assert jamming.realtime_latency_limit_ms == 9.0
+    assert configs[1].naturals[0].demand_multiplier == (
+        MAT.ATTACK_PROFILES[1].demand_multiplier
+    )
+
+
 def test_recap_formula_honors_custom_signatures_and_weights():
     baseline = MAT.recap_formula(0.5, 25.0, 0.25)
     customized = MAT.recap_formula(

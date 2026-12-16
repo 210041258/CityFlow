@@ -767,11 +767,13 @@ def generate_attack_datasets(
     rows_per_attack: int,
     out_dir: Path,
     seed: int = 42,
+    overrides: Optional["TrainingOverrides"] = None,
 ) -> Dict[str, Path]:
     """Generate one CSV dataset per attack profile. Returns name -> path."""
     out_dir.mkdir(parents=True, exist_ok=True)
     paths: Dict[str, Path] = {}
     for index, profile in enumerate(ATTACK_PROFILES):
+        profile = _profile_with_overrides(profile, overrides)
         base, naturals = _profile_to_natural(profile)
         cfg = SimulationConfig(
             target_rows=rows_per_attack,
@@ -804,7 +806,10 @@ def safe_braking_gap(speed_ms: float, tau_s: float, decel_ms2: float) -> float:
 
 def degree_of_saturation(total_queue: float, capacity: float) -> float:
     """X = q / c  (demand-to-capacity ratio; may exceed 1 when oversaturated)."""
-    return max(0.0, safe_ratio(max(0.0, total_queue), max(1e-6, capacity)))
+    queue = max(0.0, total_queue)
+    if capacity <= 0.0:
+        return 1.0 if queue > 0.0 else 0.0
+    return max(0.0, safe_ratio(queue, capacity))
 
 
 def green_fraction(phases: List[int] | List[float]) -> float:
@@ -1003,6 +1008,28 @@ class TrainingOverrides:
     # Scale-preset intersection counts (allows --small-size, --mid-size, …)
     scale_presets: Dict[str, int] = field(
         default_factory=lambda: dict(SCALE_PRESETS))
+
+
+def _profile_with_overrides(
+    profile: AttackProfile,
+    overrides: Optional[TrainingOverrides],
+) -> AttackProfile:
+    """Apply the shared CLI/config profile values before generation or training."""
+    if overrides is None:
+        return profile
+
+    profile_override = overrides.profile_overrides.get(profile.name, {})
+    return AttackProfile(
+        name=profile.name,
+        natural_condition=profile.natural_condition,
+        demand_multiplier=profile_override.get(
+            "demand_multiplier", profile.demand_multiplier),
+        snr_db=profile_override.get("snr_db", profile.snr_db),
+        latency_budget_ms=profile_override.get(
+            "latency_budget_ms", profile.latency_budget_ms),
+        tau_s=profile_override.get("tau_s", overrides.tau_s),
+        decel_ms2=profile_override.get("decel_ms2", overrides.decel_ms2),
+    )
 
 
 def _positive_float(value: str) -> float:
@@ -1274,29 +1301,7 @@ def train_one_attack(
     episodes, so later episodes improve on earlier ones.
     """
     overrides = overrides or TrainingOverrides()
-    profile_override = overrides.profile_overrides.get(profile.name, {})
-    if profile_override:
-        profile = AttackProfile(
-            name=profile.name,
-            natural_condition=profile.natural_condition,
-            demand_multiplier=profile_override.get(
-                "demand_multiplier", profile.demand_multiplier),
-            snr_db=profile_override.get("snr_db", profile.snr_db),
-            latency_budget_ms=profile_override.get(
-                "latency_budget_ms", profile.latency_budget_ms),
-            tau_s=profile_override.get("tau_s", overrides.tau_s),
-            decel_ms2=profile_override.get("decel_ms2", overrides.decel_ms2),
-        )
-    else:
-        profile = AttackProfile(
-            name=profile.name,
-            natural_condition=profile.natural_condition,
-            demand_multiplier=profile.demand_multiplier,
-            snr_db=profile.snr_db,
-            latency_budget_ms=profile.latency_budget_ms,
-            tau_s=overrides.tau_s,
-            decel_ms2=overrides.decel_ms2,
-        )
+    profile = _profile_with_overrides(profile, overrides)
     rows = _read_rows(dataset_path)[:max_steps]
     n_total = num_intersections
     n_agent = min(n_total, int(round(agent_ratio * n_total)))
@@ -1841,7 +1846,9 @@ def run_multi_attack_training(
     output_csv = output_csv or (_INSPECT_DIR / "results_multi_attack.csv")
 
     if regenerate:
-        paths = generate_attack_datasets(rows_per_attack, out_dir, seed=seed)
+        paths = generate_attack_datasets(
+            rows_per_attack, out_dir, seed=seed, overrides=overrides,
+        )
     else:
         paths = {p.stem.replace("attack_", "", 1): p
                  for p in out_dir.glob("attack_*.csv")}
